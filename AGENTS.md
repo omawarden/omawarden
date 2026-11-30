@@ -1,0 +1,26 @@
+# Agent Instructions — Omawarden Engine
+
+This repository owns the **Omawarden Engine** and **Omawarden CLI** only. The
+Overlay lives in the plugin repository; the app lives in its own repository.
+
+## Canonical docs (thin pointers)
+
+Architecture decisions, the domain glossary, contribution guidance, triage
+labels and agent conventions are canonical in [`omawarden/home`](https://github.com/omawarden/home):
+
+- [`GLOSSARY.md`](https://github.com/omawarden/home/blob/main/GLOSSARY.md)
+- [ADR index](https://github.com/omawarden/home/tree/main/docs/adr)
+- [Agent instructions](https://github.com/omawarden/home/tree/main/docs/agents)
+- [CONTRIBUTING.md](https://github.com/omawarden/home/blob/main/CONTRIBUTING.md)
+
+ADR 0040 in home records the repository boundary and the stable plugin-identity
+contract. Do not copy these documents here; edit them in home.
+
+## Repository-local conventions
+
+- Branch off `develop`; formal releases are prepared by `mise run bump` and
+  `auto-release-pr.yml`, then merged into `main`.
+- `ci.yml` runs backend checks only. Packaging scripts are in `scripts/` and
+  changelog configuration is in `cliff.toml`.
+- Keep third-party Actions pinned to full commit SHAs; the pinning and runner
+  contract tests live in `tests/`.
