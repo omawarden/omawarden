@@ -19,8 +19,19 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Gate to formal release merges
+        id: release
+        run: |
+          MSG=$(git log -1 --pretty=%s)
+          if echo "$MSG" | grep -Eq '^bump:'; then
+            echo "release=true" >> $GITHUB_OUTPUT
+          else
+            echo "release=false" >> $GITHUB_OUTPUT
+          fi
+
       - name: Check omawarden version and tag
         id: omawarden
+        if: steps.release.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

@@ -54,7 +54,6 @@ jobs:
 
       - name: Build release binary
         run: |
-          cd omawarden
           if [ "${{ matrix.use_cross }}" = "true" ]; then
             cross build --release --target ${{ matrix.target }}
           else
