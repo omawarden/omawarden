@@ -1,11 +1,10 @@
 name: Release Omawarden CLI
 
 on:
-  # Temporarily paused while backfilling historical release tags.
-  # push:
-  #   tags:
-  #     - "omawarden-[0-9]*"
-  #     - "omawarden-v[0-9]*"
+  push:
+    tags:
+      - "omawarden-[0-9]*"
+      - "omawarden-v[0-9]*"
   workflow_dispatch:
     inputs:
       tag:
