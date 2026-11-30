@@ -1,0 +1,82 @@
+[tools]
+rust = "1.99.1"
+
+# Tasks for the Omawarden workspace. Overlay-specific tasks live in the
+# plugin repository; this repository owns only the engine and CLI.
+
+[tasks.build]
+description = "Build the CLI"
+run = "cargo build"
+
+[tasks.build-release]
+description = "Build the CLI in release mode"
+run = "cargo build --release && mkdir -p bin && cp -f target/release/omawarden bin/omawarden"
+
+[tasks.dev-cli]
+description = "Run the CLI in development mode"
+run = "cargo run --"
+
+[tasks.dev-deploy-cli]
+description = "Build, package and deploy the CLI in development mode"
+run = "./scripts/package-dev.sh --install"
+
+[tasks.pkg-dev]
+description = "Build and package omawarden as a local Arch Linux package (omawarden-bin)"
+run = "./scripts/package-dev.sh $@"
+
+[tasks.pkg-git]
+description = "Build and package omawarden from Git develop branch as an Arch Linux package (omawarden-git)"
+run = "./scripts/package-git.sh $@"
+
+[tasks.version]
+description = "Show the latest engine version"
+run = """
+printf "Latest omawarden tag: "
+git tag --sort=-creatordate | grep omawarden | head -n 1
+"""
+
+[tasks.unreleased-changelog]
+description = "Show the unreleased engine changelog"
+run = """
+export RUST_LOG=off
+git cliff --tag-pattern "^omawarden-v?[0-9].*" --unreleased
+"""
+
+[tasks.bump]
+description = "Bump the engine version and create a bump commit"
+usage = '''
+arg "<version>" help="Engine version, e.g. 0.12.3"
+'''
+run = '''
+VER="${usage_version}"
+
+if [[ "$VER" == *"-dev"* || "$VER" == *".dev"* ]]; then
+  echo "Error: 'mise run bump' is for formal releases. For development pre-release bumps, use: mise run bump-dev"
+  exit 1
+fi
+
+sed -i -E "s/^version = .*/version = \"$VER\"/" Cargo.toml
+cargo check --quiet
+git add Cargo.toml Cargo.lock
+git commit -m "bump: omawarden $VER"
+echo "Successfully created commit: bump: omawarden $VER"
+'''
+
+[tasks.bump-dev]
+description = "Bump the engine version to a pre-release dev version and create a bump(dev) commit"
+usage = '''
+arg "<version>" help="Development version for the engine, e.g. 0.12.3-dev"
+'''
+run = '''
+VER="${usage_version}"
+
+if [[ "$VER" != *"-dev"* && "$VER" != *".dev"* ]]; then
+  VER="${VER}-dev"
+fi
+
+sed -i -E "s/^version = .*/version = \"$VER\"/" Cargo.toml
+cargo check --quiet
+git add Cargo.toml Cargo.lock
+git commit -m "bump(dev): omawarden $VER"
+echo "Successfully created commit: bump(dev): omawarden $VER"
+'''
