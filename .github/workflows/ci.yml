@@ -66,7 +66,7 @@ jobs:
       - name: Run workflow action pinning and runner contract checks
         run: |
           python3 tests/test_workflow_action_pinning.py
-          python3 tests/test_runner_scripts.py
+          python3 tests/test_packaging_scripts.py
 
   backend-macos:
     name: Backend macOS Test & Lint
