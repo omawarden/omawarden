@@ -130,6 +130,59 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
 
+      # The empty-changelog guard below catches a WRONG RANGE. It cannot catch a
+      # SQUASH MERGE: omawarden-0.20.0 legitimately contained 2 entries in its
+      # own history, so that guard would have passed it. What actually went
+      # wrong there is the merge method, so assert the release shape instead.
+      #
+      # `auto-tag.yml` tags the `bump:` commit that lands on `main`, and that
+      # commit has to be either the release PR's merge commit or the squashed
+      # copy of it. Only a merge keeps `develop`'s history reachable from the
+      # tag, so the release PR's merge commit is the thing to verify:
+      #
+      #   * a merge-released tag has two parents, and one of them is a commit on
+      #     `develop` (verified on 0.11.0, 0.12.0, 0.12.1, 0.12.2);
+      #   * a squash-released tag has a single parent, the previous `main` tip,
+      #     and no `develop` commit is reachable from it (omawarden-0.20.0).
+      #
+      # The check is deliberately about the tag's parents and about "some
+      # develop commit is reachable from that parent", never about the live
+      # `develop` tip: `develop` keeps moving after a release, so testing
+      # `origin/develop` itself against the tag would fail every released tag
+      # (0.12.2 already fails that way today) and would say nothing.
+      - name: Verify the release was produced by a merge, not a squash
+        run: |
+          TAG_NAME="${{ inputs.tag || github.ref_name }}"
+          TAG_NAME="${TAG_NAME#refs/tags/}"
+          TAG_COMMIT=$(git rev-parse --verify "${TAG_NAME}^{commit}")
+
+          read -r -a REV <<< "$(git rev-list --parents -n 1 "${TAG_COMMIT}")"
+          PARENT_COUNT=$(( ${#REV[@]} - 1 ))
+          echo "Release tag ${TAG_NAME} -> ${TAG_COMMIT} with ${PARENT_COUNT} parent commit(s)"
+
+          if [ "${PARENT_COUNT}" -lt 2 ]; then
+            echo "::error::Release tag ${TAG_NAME} points at ${TAG_COMMIT}, a commit with a single parent, so it was not created by merging the release PR. The release PR for ${TAG_NAME} was squash-merged, which drops develop's history out of the tag and is why the published changelog is wrong. Redo the release with a Merge commit (see auto-release-pr.yml) and re-tag."
+            exit 1
+          fi
+
+          git fetch --no-tags origin "+refs/heads/develop:refs/remotes/origin/develop"
+          DEVELOP_TIP=$(git rev-parse --verify refs/remotes/origin/develop)
+
+          MERGED_FROM_DEVELOP=false
+          for parent in "${REV[@]:1}"; do
+            if git merge-base --is-ancestor "${parent}" "${DEVELOP_TIP}"; then
+              echo "Parent ${parent} is reachable from develop (${DEVELOP_TIP})"
+              MERGED_FROM_DEVELOP=true
+            fi
+          done
+
+          if [ "${MERGED_FROM_DEVELOP}" != "true" ]; then
+            echo "::error::Release tag ${TAG_NAME} has ${PARENT_COUNT} parents but none of them is a commit on develop, so the release was not produced by merging develop into main. Reconcile main and develop with a Merge commit and re-tag."
+            exit 1
+          fi
+
+          echo "${TAG_NAME} was produced by a merge of develop into main."
+
       - name: Download all build artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:

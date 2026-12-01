@@ -150,7 +150,13 @@ class TestWorkflowActionPinning(unittest.TestCase):
 class TestReleaseChangelogRange(unittest.TestCase):
     """`--latest` walks back from the release tag, but auto-tag.yml creates that
     tag on HEAD before dispatching the release, so the walk returns an empty
-    range and the release body loses every entry. The range must be explicit."""
+    range and the release body loses every entry. The range must be explicit.
+
+    Note this fixes a wrong range, not the omawarden-0.20.0 defect: that tag's
+    own history genuinely held 2 entries, so an explicit range alone still
+    produces a 2-entry body. The merge-shape guard below is what catches the
+    squash merge that caused it.
+    """
 
     def test_git_cliff_invocation_does_not_use_latest(self):
         step = find_step_by_name("release-omawarden.yml", "Generate Changelog with git-cliff")
@@ -363,6 +369,147 @@ class TestAutoTagMainToDevelopSync(unittest.TestCase):
             again = run_script(script, work)
             self.assertEqual(again.returncode, 0, msg=again.stdout + again.stderr)
             self.assertIn("already contains main", again.stdout)
+
+
+class TestReleaseMergeShape(unittest.TestCase):
+    """The empty-changelog guard catches a wrong *range*. It would not have
+    caught omawarden-0.20.0, whose own history legitimately held 2 entries, so
+    that guard would have passed it. What was actually wrong there is the merge
+    method, so the workflow asserts the release's shape instead."""
+
+    STEP_NAME = "Verify the release was produced by a merge, not a squash"
+
+    def guard_script(self, tag_name):
+        script = find_step_by_name("release-omawarden.yml", self.STEP_NAME)["run"]
+        return script.replace(
+            "${{ inputs.tag || github.ref_name }}", tag_name
+        ).replace("${TAG_NAME#refs/tags/}", "${TAG_NAME#refs/tags/}")
+
+    def test_step_exists_and_runs_before_publishing(self):
+        steps = [
+            step.get("name")
+            for job in load_workflow("release-omawarden.yml")["jobs"].values()
+            for step in job.get("steps", [])
+        ]
+        guard = steps.index(self.STEP_NAME)
+        self.assertLess(guard, steps.index("Create Release"))
+        # It must run before the artifacts are even fetched, so a bad merge
+        # method fails fast instead of after the changelog is generated.
+        self.assertLess(guard, steps.index("Resolve changelog range"))
+
+    def merge_released_repo(self, tmp):
+        """A repo shaped like the 0.12.2 release: develop is merged into main
+        with --no-ff and the tag lands on the two-parent merge commit."""
+        root = Path(tmp) / "repo"
+        git(tmp, "init", "-q", "--bare", str(Path(tmp) / "origin.git"))
+        git(tmp, "clone", "-q", str(Path(tmp) / "origin.git"), str(root))
+        git(root, "checkout", "-q", "-b", "develop")
+        (root / "work.txt").write_text("develop\n", encoding="utf-8")
+        git(root, "add", "work.txt")
+        git(root, "commit", "-q", "-m", "feat: develop work")
+        git(root, "push", "-q", "origin", "develop")
+        git(root, "push", "-q", "origin", "develop:main")
+
+        # develop moves ahead of main, so the merge below is a real one.
+        (root / "develop-only.txt").write_text("more develop\n", encoding="utf-8")
+        git(root, "add", "develop-only.txt")
+        git(root, "commit", "-q", "-m", "fix: develop-only change")
+        git(root, "push", "-q", "origin", "develop")
+
+        git(root, "checkout", "-q", "main")
+        git(root, "commit", "-q", "--allow-empty", "-m", "chore: main side")
+        git(
+            root,
+            "merge",
+            "--no-ff",
+            "develop",
+            "-m",
+            "Merge pull request #1 from omawarden/develop",
+        )
+        git(root, "tag", "-a", "omawarden-9.9.0", "-m", "Release omawarden-9.9.0")
+        git(root, "push", "-q", "origin", "main", "omawarden-9.9.0")
+        return root
+
+    def squash_released_repo(self, tmp):
+        """A repo shaped like the 0.20.0 release: the release PR's changes are
+        squashed onto main, so the tagged commit has exactly one parent."""
+        root = Path(tmp) / "repo"
+        git(tmp, "init", "-q", "--bare", str(Path(tmp) / "origin.git"))
+        git(tmp, "clone", "-q", str(Path(tmp) / "origin.git"), str(root))
+        git(root, "checkout", "-q", "-b", "develop")
+        (root / "work.txt").write_text("develop base\n", encoding="utf-8")
+        git(root, "add", "work.txt")
+        git(root, "commit", "-q", "-m", "feat: develop work")
+        git(root, "push", "-q", "origin", "develop")
+        git(root, "push", "-q", "origin", "develop:main")
+
+        # The squashed copy of develop's change, committed on main alone.
+        git(root, "checkout", "-q", "main")
+        (root / "work.txt").write_text("develop released\n", encoding="utf-8")
+        git(root, "add", "work.txt")
+        git(root, "commit", "-q", "-m", "bump: omawarden 9.9.0 (#1)")
+        git(root, "tag", "-a", "omawarden-9.9.0", "-m", "Release omawarden-9.9.0")
+        git(root, "push", "-q", "origin", "main", "omawarden-9.9.0")
+        return root
+
+    def test_merge_release_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.merge_released_repo(tmp)
+            result = run_script(self.guard_script("omawarden-9.9.0"), root)
+            self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+            self.assertIn("merge of develop into main", result.stdout)
+
+    def test_squash_release_fails_loudly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.squash_released_repo(tmp)
+            result = run_script(self.guard_script("omawarden-9.9.0"), root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("::error::", result.stdout)
+            self.assertIn("squash", result.stdout.lower())
+            self.assertIn("Merge commit", result.stdout)
+
+    def test_merge_release_still_passes_after_develop_moves_on(self):
+        """`develop` gains commits after the tag, which is the normal state by
+        the time a release is published. The guard must not treat that as
+        divergence, because it never compares against the live develop tip."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.merge_released_repo(tmp)
+            git(root, "checkout", "-q", "develop")
+            git(root, "commit", "-q", "--allow-empty", "-m", "fix: post-release work")
+            git(root, "commit", "-q", "--allow-empty", "-m", "fix: more post-release work")
+            git(root, "push", "-q", "origin", "develop")
+            result = run_script(self.guard_script("omawarden-9.9.0"), root)
+            self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+
+    def test_two_parent_merge_not_rooted_in_develop_fails(self):
+        """Two parents alone is not enough: an unrelated branch merged into
+        main also yields a two-parent commit, and must not be accepted."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            git(tmp, "init", "-q", "--bare", str(Path(tmp) / "origin.git"))
+            git(tmp, "clone", "-q", str(Path(tmp) / "origin.git"), str(root))
+            git(root, "checkout", "-q", "-b", "develop")
+            git(root, "commit", "-q", "--allow-empty", "-m", "feat: develop work")
+            git(root, "push", "-q", "origin", "develop")
+            git(root, "checkout", "-q", "-b", "main")
+            git(root, "commit", "-q", "--allow-empty", "-m", "chore: main work")
+            git(root, "checkout", "-q", "-b", "feature")
+            git(root, "commit", "-q", "--allow-empty", "-m", "feat: unrelated")
+            git(root, "checkout", "-q", "main")
+            git(
+                root,
+                "merge",
+                "--no-ff",
+                "feature",
+                "-m",
+                "Merge pull request #9 from omawarden/feature",
+            )
+            git(root, "tag", "-a", "omawarden-9.9.0", "-m", "Release omawarden-9.9.0")
+            git(root, "push", "-q", "origin", "main", "omawarden-9.9.0")
+            result = run_script(self.guard_script("omawarden-9.9.0"), root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("::error::", result.stdout)
+            self.assertIn("not produced by merging develop", result.stdout)
 
 
 if __name__ == "__main__":
