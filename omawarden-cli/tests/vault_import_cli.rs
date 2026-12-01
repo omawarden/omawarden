@@ -276,6 +276,44 @@ impl MockBitwardenServer {
     }
 }
 
+/// The daemon runs with `PATH` limited to this directory, so the stub must drain
+/// its stdin with a shell builtin. Calling `cat` here exits immediately (EPIPE on
+/// the engine's token write), which intermittently locks the vault during the
+/// 401 renewal and surfaces as "Vault session changed." on shared runners.
+fn write_keyring_stub(dir: &Path) {
+    let keyring = dir.join("secret-tool");
+    fs::write(
+        &keyring,
+        "#!/bin/sh\ncase \"$*\" in\nlookup*'kind access_token'*) echo fixture-access-token;;\nlookup*'kind refresh_token'*) echo fixture-refresh-token;;\nstore*) while IFS= read -r _fixture_line; do :; done; exit 0;;\nclear*) exit 0;;\n*) exit 1;;\nesac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&keyring, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn keyring_stub_consumes_the_full_token_write() {
+    let temp = tempfile::tempdir().unwrap();
+    write_keyring_stub(temp.path());
+
+    let mut child = Command::new(temp.path().join("secret-tool"))
+        .arg("store")
+        .env("PATH", temp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Larger than a pipe buffer: a stub that exits without reading fails here
+    // deterministically instead of only under CI load.
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&vec![b'x'; 256 * 1024])
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
 struct TestImportEnv {
     temp: tempfile::TempDir,
     user_key: SymmetricCryptoKey,
@@ -288,13 +326,7 @@ impl TestImportEnv {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
 
-        let keyring = dir.join("secret-tool");
-        fs::write(
-            &keyring,
-            "#!/bin/sh\ncase \"$*\" in\nlookup*'kind access_token'*) echo fixture-access-token;;\nlookup*'kind refresh_token'*) echo fixture-refresh-token;;\nstore*) cat >/dev/null; exit 0;;\nclear*) exit 0;;\n*) exit 1;;\nesac\n",
-        )
-        .unwrap();
-        fs::set_permissions(&keyring, fs::Permissions::from_mode(0o700)).unwrap();
+        write_keyring_stub(dir);
 
         let email = "import@fixture.invalid";
         let master_password = "fixture-master-password";
