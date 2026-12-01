@@ -14,7 +14,7 @@ use omawarden_engine::vault::VaultManager;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use super::io::parse_cli_bool;
+use super::io::{emit_vault_error, parse_cli_bool};
 pub(crate) use create::CreateItemAction;
 
 #[derive(Subcommand)]
@@ -427,6 +427,13 @@ pub(crate) enum VaultAction {
         password_file: Option<PathBuf>,
         #[arg(
             long,
+            hide = true,
+            value_name = "PASSWORD",
+            help = "Rejected: secrets in argv are visible through /proc/<pid>/cmdline"
+        )]
+        password: Option<String>,
+        #[arg(
+            long,
             help = "Confirm unencrypted plaintext export without interactive prompt"
         )]
         allow_plaintext: bool,
@@ -468,6 +475,13 @@ pub(crate) enum VaultAction {
             help = "Read import password from a file (Zero-Argv compliant)"
         )]
         password_file: Option<PathBuf>,
+        #[arg(
+            long,
+            hide = true,
+            value_name = "PASSWORD",
+            help = "Rejected: secrets in argv are visible through /proc/<pid>/cmdline"
+        )]
+        password: Option<String>,
         #[arg(
             long,
             help = "Validate, normalize, and preview import plan without modifying the Vault"
@@ -616,38 +630,63 @@ pub(crate) fn run(action: VaultAction, cfg: &Config) -> ExitCode {
         VaultAction::Export {
             format,
             output,
+            password,
             password_stdin,
             password_file,
             allow_plaintext,
             force,
             json,
-        } => export::handle_vault_export(
-            &format,
-            output.as_deref(),
-            password_stdin,
-            password_file.as_deref(),
-            allow_plaintext,
-            force,
-            json,
-        ),
+        } => {
+            if let Some(password) = password {
+                return reject_password_flag(password, json);
+            }
+            export::handle_vault_export(
+                &format,
+                output.as_deref(),
+                password_stdin,
+                password_file.as_deref(),
+                allow_plaintext,
+                force,
+                json,
+            )
+        }
         VaultAction::Import {
             file,
             format,
             folder,
+            password,
             password_stdin,
             password_file,
             dry_run,
             yes,
             json,
-        } => import::handle_vault_import(
-            &file,
-            &format,
-            folder.as_deref(),
-            password_stdin,
-            password_file.as_deref(),
-            dry_run,
-            yes,
-            json,
-        ),
+        } => {
+            if let Some(password) = password {
+                return reject_password_flag(password, json);
+            }
+            import::handle_vault_import(
+                &file,
+                &format,
+                folder.as_deref(),
+                password_stdin,
+                password_file.as_deref(),
+                dry_run,
+                yes,
+                json,
+            )
+        }
     }
+}
+
+/// Zero-Argv guard (Security Rule 11): a `--password` value in argv is already
+/// exposed through `/proc/<pid>/cmdline`, so the CLI refuses it with an explicit
+/// message instead of letting clap report an anonymous unknown-argument error.
+fn reject_password_flag(mut password: String, json_mode: bool) -> ExitCode {
+    use zeroize::Zeroize;
+    password.zeroize();
+    emit_vault_error(
+        json_mode,
+        "Refusing --password: secrets passed in argv are visible to other users via /proc/<pid>/cmdline. Use --password-stdin or --password-file <PATH>.",
+    );
+    ExitCode::FAILURE
 }
