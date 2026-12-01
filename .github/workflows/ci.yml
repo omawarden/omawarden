@@ -68,6 +68,7 @@ jobs:
         run: |
           python3 tests/test_workflow_action_pinning.py
           python3 tests/test_packaging_scripts.py
+          python3 tests/test_release_pr_fallback.py
 
   backend-macos:
     name: Backend macOS Test & Lint
