@@ -69,7 +69,10 @@ impl VaultExportFormat {
 }
 
 /// Result of exporting a personal Vault inside the Omawarden Engine.
-#[derive(Debug)]
+///
+/// Deliberately does not derive `Debug`: `Zeroizing` forwards `Debug` to the
+/// inner value, so `{:?}` would print an entire plaintext Vault. The manual
+/// implementation reports only non-sensitive metadata.
 pub struct VaultExportResult {
     pub format: VaultExportFormat,
     pub content: Zeroizing<String>,
@@ -77,6 +80,22 @@ pub struct VaultExportResult {
     pub folder_count: usize,
     pub skipped: Map<String, Value>,
     pub warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for VaultExportResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultExportResult")
+            .field("format", &self.format)
+            .field(
+                "content",
+                &format_args!("<redacted {} bytes>", self.content.len()),
+            )
+            .field("item_count", &self.item_count)
+            .field("folder_count", &self.folder_count)
+            .field("skipped", &self.skipped)
+            .field("warnings", &self.warnings)
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -1140,6 +1159,11 @@ impl std::io::Write for ZeroizingVecWriter {
 /// Exports Login (`"login"`) and Secure Note (`"note"`) personal ciphers using the exact
 /// case-sensitive Bitwarden CSV header row. Excludes Trash, Organization ciphers, and
 /// Attachments, and skips Cards, Identities, and SSH Keys with structured counts and warnings.
+///
+/// `folder_count` counts folders that actually appear in the file. CSV carries folders as a
+/// per-item column rather than as records, so a folder with no exported item cannot be
+/// represented and is not counted. JSON formats write every folder and therefore count every
+/// folder; in both cases the number describes the export file, not the Vault.
 pub fn export_personal_vault_csv(
     storage: &VaultStorage,
     user_key: &SymmetricCryptoKey,
@@ -1154,7 +1178,11 @@ pub fn export_personal_vault_csv(
         folder_map.insert(id, name);
     }
 
-    let mut writer = csv::Writer::from_writer(ZeroizingVecWriter::new());
+    let mut writer = csv::WriterBuilder::new()
+        // RFC 4180 specifies CRLF record terminators; official Bitwarden CSV
+        // exports use them, and some importers are stricter than Vaultwarden.
+        .terminator(csv::Terminator::CRLF)
+        .from_writer(ZeroizingVecWriter::new());
     writer
         .write_record(BITWARDEN_CSV_HEADERS)
         .map_err(|e| format!("Failed to write CSV header row: {e}"))?;
@@ -2237,5 +2265,56 @@ mod tests {
         assert_eq!(result.folder_count, 0);
         assert!(result.skipped.is_empty());
         assert!(result.warnings.is_empty());
+    }
+
+    #[test]
+    fn export_result_debug_redacts_plaintext_content() {
+        let result = VaultExportResult {
+            format: VaultExportFormat::Json,
+            content: Zeroizing::new(
+                r#"{"items":[{"login":{"password":"hunter2-should-not-print"}}]}"#.to_string(),
+            ),
+            item_count: 1,
+            folder_count: 0,
+            skipped: Map::new(),
+            warnings: Vec::new(),
+        };
+
+        let rendered = format!("{result:?}");
+        assert!(
+            !rendered.contains("hunter2-should-not-print"),
+            "Debug output leaked export content: {rendered}"
+        );
+        assert!(rendered.contains("VaultExportResult"));
+        assert!(rendered.contains("redacted"));
+    }
+
+    #[test]
+    fn csv_export_uses_rfc4180_crlf_record_terminators() {
+        let user_key = make_key(0x71);
+        let enc = |s: &str| user_key.encrypt_string(s).unwrap();
+        let storage = VaultStorage {
+            ciphers: vec![json!({
+                "id": "cipher-note",
+                "organizationId": null,
+                "folderId": null,
+                "type": 2,
+                "name": enc("Note"),
+                "notes": enc("first line\nsecond line"),
+                "favorite": false,
+                "deletedDate": null,
+                "secureNote": { "type": 0 }
+            })],
+            ..Default::default()
+        };
+
+        let result =
+            export_personal_vault(&storage, &user_key, VaultExportFormat::Csv, None).unwrap();
+
+        assert!(result.content.ends_with("\r\n"), "CSV must end with CRLF");
+        // Header plus one data record; the embedded note newline stays a bare LF
+        // inside the quoted field.
+        assert_eq!(result.content.matches("\r\n").count(), 2);
+        assert_eq!(result.content.matches('\n').count(), 3);
     }
 }

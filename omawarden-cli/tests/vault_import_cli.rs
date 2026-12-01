@@ -513,15 +513,25 @@ fn cli_rejects_password_flag_format_mismatch_and_oversized_files() {
     let json_path = env.temp.path().join("sample.json");
     fs::write(&json_path, r#"{"encrypted":false,"folders":[],"items":[]}"#).unwrap();
 
-    // 1. Rule 11 Zero-Argv: --password must be rejected by CLI parser
+    // 1. Rule 11 Zero-Argv: --password must be rejected by CLI parser with an
+    // explicit message that points at the safe transports.
     let pw_out = env.run_cli(&[
         "vault",
         "import",
         json_path.to_str().unwrap(),
         "--password",
-        "secret",
+        "leak-in-argv-9c3f",
     ]);
     assert!(!pw_out.status.success(), "--password must fail closed");
+    let pw_stderr = String::from_utf8_lossy(&pw_out.stderr);
+    assert!(
+        pw_stderr.contains("Refusing --password") && pw_stderr.contains("--password-stdin"),
+        "stderr: {pw_stderr}"
+    );
+    assert!(
+        !pw_stderr.contains("leak-in-argv-9c3f"),
+        "the rejected secret must never be echoed: {pw_stderr}"
+    );
 
     // 2. Explicit --format mismatch fails closed with zero HTTP calls
     let mismatch = env.run_cli(&[

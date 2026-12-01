@@ -134,7 +134,9 @@ pub struct VaultImportSummary {
 }
 
 /// Full local import plan ready for either `--dry-run` reporting or `POST /api/ciphers/import`.
-#[derive(Debug)]
+///
+/// Deliberately does not derive `Debug`: `cipher_names` holds plaintext item names and
+/// `request_payload` the encrypted request body, neither of which belongs in a log line.
 pub struct PlannedVaultImport {
     pub detected_format: DetectedImportFormat,
     pub cipher_count: usize,
@@ -147,6 +149,24 @@ pub struct PlannedVaultImport {
     pub cipher_names: Vec<String>,
     /// Encrypted `POST /api/ciphers/import` JSON body (`folders`, `ciphers`, `folderRelationships`).
     pub request_payload: Value,
+}
+
+impl std::fmt::Debug for PlannedVaultImport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannedVaultImport")
+            .field("detected_format", &self.detected_format)
+            .field("cipher_count", &self.cipher_count)
+            .field("folders_reused", &self.folders_reused)
+            .field("folders_created", &self.folders_created)
+            .field("skipped_unsupported", &self.skipped_unsupported)
+            .field("warnings", &self.warnings)
+            .field(
+                "cipher_names",
+                &format_args!("<redacted {} entries>", self.cipher_names.len()),
+            )
+            .field("request_payload", &"<redacted encrypted payload>")
+            .finish()
+    }
 }
 
 impl PlannedVaultImport {
@@ -620,7 +640,7 @@ struct NormalizedPasswordHistoryEntry {
     password: String,
 }
 
-#[derive(Debug, Clone, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct NormalizedCipher {
     cipher_type: i64,
     name: String,
@@ -2673,6 +2693,30 @@ mod tests {
             assert_eq!(c["folderId"].as_str(), Some("existing-uuid-1"));
         }
 
+        // --folder override matching an existing folder by UUID (not just by name)
+        let plan_uuid = plan_personal_vault_import(
+            &storage,
+            &key,
+            &raw,
+            VaultImportFormat::Auto,
+            Some("existing-uuid-2"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan_uuid.folders_reused, 1);
+        assert_eq!(plan_uuid.folders_created, 0);
+        assert!(plan_uuid.request_payload["folders"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(plan_uuid.request_payload["folderRelationships"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        for c in plan_uuid.request_payload["ciphers"].as_array().unwrap() {
+            assert_eq!(c["folderId"].as_str(), Some("existing-uuid-2"));
+        }
+
         // --folder override creating a new folder
         let plan_new = plan_personal_vault_import(
             &storage,
@@ -2701,6 +2745,35 @@ mod tests {
                 { "key": 2, "value": 0 }
             ])
         );
+    }
+
+    #[test]
+    fn planned_import_debug_redacts_cipher_names_and_encrypted_payload() {
+        let key = test_user_key();
+        let storage = empty_storage();
+        let doc = json!({
+            "encrypted": false,
+            "folders": [],
+            "items": [
+                { "type": 2, "name": "Super Secret Note Name", "secureNote": { "type": 0 } }
+            ]
+        });
+        let raw = serde_json::to_vec(&doc).unwrap();
+        let plan =
+            plan_personal_vault_import(&storage, &key, &raw, VaultImportFormat::Auto, None, None)
+                .unwrap();
+
+        let rendered = format!("{plan:?}");
+        assert!(
+            !rendered.contains("Super Secret Note Name"),
+            "Debug output leaked a plaintext cipher name: {rendered}"
+        );
+        assert!(
+            !rendered.contains("folderRelationships"),
+            "Debug output leaked the encrypted request payload: {rendered}"
+        );
+        assert!(rendered.contains("PlannedVaultImport"));
+        assert!(rendered.contains("redacted"));
     }
 
     #[test]

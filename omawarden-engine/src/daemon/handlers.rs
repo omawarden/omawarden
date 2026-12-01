@@ -989,5 +989,13 @@ pub fn handle_client_with_peer(
     } else {
         let _ = writeln!(stream, "{}", response);
     }
+
+    // `vault_export` copies the serialized export into the response envelope. The
+    // engine's original buffer is `Zeroizing`, so wipe this copy too instead of
+    // leaving plaintext export bytes in freed memory.
+    if let Some(Value::String(content)) = response.get_mut("content") {
+        use zeroize::Zeroize;
+        content.zeroize();
+    }
     Ok(())
 }

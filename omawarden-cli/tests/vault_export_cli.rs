@@ -730,9 +730,22 @@ fn vault_export_security_guards_non_interactive_stdout_and_zero_argv() {
     assert_eq!(doc["encrypted"], false);
     assert_eq!(doc["items"].as_array().unwrap().len(), 5);
 
-    // 4. Rule 11 Zero-Argv: --password CLI flag is rejected fail-closed
-    let out = env.run_cli(&["vault", "export", "--password", "leak-in-argv"], None);
+    // 4. Rule 11 Zero-Argv: --password CLI flag is rejected fail-closed with an
+    // explicit message that points at the safe transports.
+    let out = env.run_cli(
+        &["vault", "export", "--password", "leak-in-argv-9c3f"],
+        None,
+    );
     assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Refusing --password") && stderr.contains("--password-stdin"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("leak-in-argv-9c3f"),
+        "the rejected secret must never be echoed: {stderr}"
+    );
 }
 
 #[cfg(unix)]
