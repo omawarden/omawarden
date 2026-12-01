@@ -3,6 +3,6 @@ members = ["omawarden-engine", "omawarden-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.12.2"
+version = "0.20.0"
 edition = "2021"
 authors = ["icyleaf"]

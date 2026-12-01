@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "omawarden-cli"
-version = "0.12.2"
+version = "0.20.0"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -1227,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "omawarden-engine"
-version = "0.12.2"
+version = "0.20.0"
 dependencies = [
  "aes",
  "argon2",
