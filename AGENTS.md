@@ -22,5 +22,9 @@ contract. Do not copy these documents here; edit them in home.
   `auto-release-pr.yml`, then merged into `main`.
 - `ci.yml` runs backend checks only. Packaging scripts are in `scripts/` and
   changelog configuration is in `cliff.toml`.
+- `scripts/verify-bitwarden-interop.sh` is the interoperability gate for the
+  Vault export/import formats. It round-trips every format through the official
+  `bw` CLI against a throwaway Vaultwarden; run it whenever `vault_export` or
+  `vault_import` changes (requires docker, node and a Bitwarden CLI).
 - Keep third-party Actions pinned to full commit SHAs; the pinning and runner
   contract tests live in `tests/`.
