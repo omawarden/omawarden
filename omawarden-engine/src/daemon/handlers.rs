@@ -13,6 +13,28 @@ use super::protocol::{
 use super::server::{get_peer_pid, verify_peer_credentials};
 use super::state::{should_touch_activity, DaemonState};
 
+/// Fail closed only for successful plaintext responses. An error envelope carries
+/// no plaintext, so keep the engine's original diagnostic instead of masking it.
+pub(crate) fn write_plaintext_response(
+    stream: &mut dyn Write,
+    response: &Value,
+    session_changed: bool,
+) {
+    if session_changed && response.get("ok").and_then(Value::as_bool) == Some(true) {
+        let _ = writeln!(
+            stream,
+            "{}",
+            json!({
+                "ok": false,
+                "error": "Vault session changed.",
+                "protocol_version": CURRENT_PROTOCOL_VERSION
+            })
+        );
+    } else {
+        let _ = writeln!(stream, "{}", response);
+    }
+}
+
 pub fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> std::io::Result<()> {
     let peer_pid = get_peer_pid(&stream).ok();
     handle_client_with_peer(stream, state, peer_pid)
@@ -972,23 +994,11 @@ pub fn handle_client_with_peer(
             .or_insert_with(|| json!(CURRENT_PROTOCOL_VERSION));
     }
 
-    if reads_plaintext
+    let session_changed = reads_plaintext
         && state.vault_mgr.cache_session().ok().is_none_or(|now| {
             !now.unlocked || session.is_none_or(|then| now.generation != then.generation)
-        })
-    {
-        let _ = writeln!(
-            stream,
-            "{}",
-            json!({
-                "ok": false,
-                "error": "Vault session changed.",
-                "protocol_version": CURRENT_PROTOCOL_VERSION
-            })
-        );
-    } else {
-        let _ = writeln!(stream, "{}", response);
-    }
+        });
+    write_plaintext_response(&mut stream, &response, session_changed);
 
     // `vault_export` copies the serialized export into the response envelope. The
     // engine's original buffer is `Zeroizing`, so wipe this copy too instead of

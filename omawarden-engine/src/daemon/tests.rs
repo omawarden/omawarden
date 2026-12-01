@@ -2711,3 +2711,39 @@ fn test_lock_advances_epoch_even_when_cleanup_is_pending() {
         "81"
     );
 }
+
+#[test]
+fn post_response_guard_hides_plaintext_but_keeps_error_diagnostics() {
+    fn reply(response: Value, session_changed: bool) -> Value {
+        let mut buffer = Vec::new();
+        super::handlers::write_plaintext_response(&mut buffer, &response, session_changed);
+        serde_json::from_slice(&buffer).unwrap()
+    }
+
+    let ok = json!({
+        "ok": true,
+        "content": "plaintext-from-previous-session",
+        "protocol_version": 1
+    });
+    let rejected = reply(ok.clone(), true);
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(rejected["error"], "Vault session changed.");
+    assert!(
+        rejected.get("content").is_none(),
+        "plaintext from a stale session must not escape"
+    );
+
+    let err = json!({
+        "ok": false,
+        "error": "Failed to store renewed credentials in the keyring",
+        "protocol_version": 1
+    });
+    let preserved = reply(err.clone(), true);
+    assert_eq!(preserved, err, "an error envelope must keep the real cause");
+
+    let unchanged = reply(ok.clone(), false);
+    assert_eq!(
+        unchanged, ok,
+        "an unchanged session must return the response as-is"
+    );
+}
