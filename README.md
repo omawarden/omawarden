@@ -38,6 +38,42 @@ Run `mise run --list` for workspace tasks, including `build`, `build-release`,
 `dev-cli`, `pkg-dev`, `pkg-git`, `version`, `unreleased-changelog`, `bump` and
 `bump-dev`.
 
+## Vault export and import
+
+`omawarden vault export` and `omawarden vault import` speak the Bitwarden
+personal-Vault formats, so files round-trip with the official Bitwarden clients
+and Vaultwarden.
+
+| Format | Export | Import | Contents |
+| --- | --- | --- | --- |
+| `encrypted_json` | yes | yes | All five cipher types, password-protected with a KDF header |
+| `account_encrypted_json` | yes | yes | All five cipher types, encrypted with the account key (no file password) |
+| `json` | yes | yes | All five cipher types, plaintext |
+| `csv` | yes | yes | Logins and Secure Notes only; Cards, Identities and SSH Keys are reported as skipped |
+
+```bash
+# Full-fidelity encrypted backup: the password comes from stdin or a file, never argv
+omawarden vault export --format encrypted_json --password-file ./export.pass -o vault.json
+
+# Bitwarden-compatible CSV for spreadsheet use
+omawarden vault export --format csv -o vault.csv
+
+# Preview an import, then apply it
+omawarden vault import vault.json --dry-run --json
+omawarden vault import vault.json --yes
+```
+
+Both commands are Daemon Protocol actions (`vault_export`, `vault_import`) gated
+by the `vault_export_import` capability. Secrets are never accepted in argv:
+`--password` is rejected, and `--password-stdin` / `--password-file <PATH>` are
+the only transports. Exported files are created with mode `0600`, plaintext
+exports require `--allow-plaintext`, and writing plaintext to a terminal
+additionally requires `--force`.
+
+`scripts/verify-bitwarden-interop.sh` is the interoperability gate. It starts a
+throwaway Vaultwarden, builds a fixture covering all five cipher types, and
+round-trips every format through the official `bw` CLI in both directions.
+
 ## Repository boundaries
 
 - Engine and CLI: this repository.
