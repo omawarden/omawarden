@@ -59,3 +59,31 @@ jobs:
         run: |
           echo "Dispatching release-omawarden.yml for ${{ steps.omawarden.outputs.tag_name }}..."
           gh workflow run release-omawarden.yml -f tag="${{ steps.omawarden.outputs.tag_name }}"
+
+      # Tagging from main leaves develop behind. Without this sync the next
+      # release PR re-introduces the divergence, and a squash-merged release PR
+      # leaves main and develop carrying different versions of the same changes.
+      #
+      # This lives in the auto-tag job on purpose: a job-level `if:` cannot read
+      # another job's `steps`, so a separate job would need outputs plumbing for
+      # a gate the step below already has.
+      - name: Sync main back to develop
+        if: steps.release.outputs.release == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch origin main develop
+          git checkout -B develop origin/develop
+
+          if git merge-base --is-ancestor origin/main origin/develop; then
+            echo "develop already contains main. Nothing to sync."
+            exit 0
+          fi
+
+          if ! git merge --no-ff origin/main -m "chore: sync main back to develop"; then
+            echo "::error::develop cannot absorb main: the merge conflicts, so main and develop have diverged. The release PR was most likely squash-merged, which leaves main and develop carrying different versions of the same changes. Refusing to resolve this automatically: a human must reconcile main and develop before the next release."
+            git merge --abort
+            exit 1
+          fi
+
+          git push origin develop

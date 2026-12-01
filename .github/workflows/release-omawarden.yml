@@ -136,15 +136,64 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      # `--latest` walks backwards from the release tag, and auto-tag.yml creates
+      # that tag on HEAD before dispatching this workflow, so the walk stops
+      # immediately and yields an empty range. Resolve the previous release tag
+      # explicitly instead and hand git-cliff a real `<prev>..<tag>` range.
+      - name: Resolve changelog range
+        id: range
+        run: |
+          TAG_NAME="${{ inputs.tag || github.ref_name }}"
+          TAG_NAME="${TAG_NAME#refs/tags/}"
+          TAG_PATTERN='^omawarden-v?[0-9].*'
+
+          # Newest release tags first, current tag excluded, newest candidate
+          # that really is an ancestor of this tag wins.
+          mapfile -t CANDIDATES < <(
+            git tag --list --sort=-v:refname | grep -E "${TAG_PATTERN}" || true
+          )
+
+          PREV_TAG=""
+          for candidate in "${CANDIDATES[@]}"; do
+            if [ "${candidate}" = "${TAG_NAME}" ]; then
+              continue
+            fi
+            if git merge-base --is-ancestor "${candidate}" "${TAG_NAME}"; then
+              PREV_TAG="${candidate}"
+              break
+            fi
+          done
+
+          if [ -n "${PREV_TAG}" ]; then
+            echo "range=${PREV_TAG}..${TAG_NAME}" >> "$GITHUB_OUTPUT"
+            echo "Changelog range: ${PREV_TAG}..${TAG_NAME}"
+          else
+            # First release: no predecessor to diff against, use all history.
+            echo "range=" >> "$GITHUB_OUTPUT"
+            echo "No previous release tag; the changelog covers the full history."
+          fi
+
       - name: Generate Changelog with git-cliff
         uses: orhun/git-cliff-action@4a4a951bc43fafe41cd2348d181853f52356bee7 # v4.4.2
         with:
           config: cliff.toml
-          args: --tag ${{ inputs.tag || github.ref_name }} --tag-pattern "^omawarden-v?[0-9].*"  --strip header --latest
+          args: ${{ steps.range.outputs.range }} --tag ${{ inputs.tag || github.ref_name }} --tag-pattern "^omawarden-v?[0-9].*" --strip header
         env:
           OUTPUT: CHANGELOG.md
           GITHUB_REPO: ${{ github.repository }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # A wrong or empty range must break the run: publishing a two-line body
+      # and hand-fixing it afterwards is exactly the failure this guards.
+      - name: Verify changelog is not empty
+        run: |
+          RANGE="${{ steps.range.outputs.range }}"
+          COUNT=$(grep -c '^- ' CHANGELOG.md || true)
+          if [ "${COUNT}" -eq 0 ]; then
+            echo "::error::git-cliff produced no changelog entries for range '${RANGE:-<full history>}' (tag ${{ inputs.tag || github.ref_name }}). The computed range is wrong; refusing to publish an empty release body."
+            exit 1
+          fi
+          echo "Changelog contains ${COUNT} entries for range '${RANGE:-<full history>}'."
 
       - name: Create Release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
