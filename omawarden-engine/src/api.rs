@@ -363,42 +363,7 @@ impl TwoFactorProviderType {
     }
 }
 
-/// Returns a stable device identifier (UUID format) for Bitwarden identity endpoints.
-/// Uses `/etc/machine-id` or `/var/lib/dbus/machine-id` if available,
-/// or falls back to an RFC 4122 v4 UUID.
-pub fn get_device_identifier() -> String {
-    for path in &["/etc/machine-id", "/var/lib/dbus/machine-id"] {
-        if let Ok(id) = std::fs::read_to_string(path) {
-            let trimmed = id.trim();
-            if trimmed.len() == 32 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-                return format!(
-                    "{}-{}-{}-{}-{}",
-                    &trimmed[0..8],
-                    &trimmed[8..12],
-                    &trimmed[12..16],
-                    &trimmed[16..20],
-                    &trimmed[20..32]
-                );
-            }
-        }
-    }
-
-    use rand_core::RngCore;
-    let mut bytes = [0u8; 16];
-    let mut rng = rand_core::OsRng;
-    rng.fill_bytes(&mut bytes);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3],
-        bytes[4], bytes[5],
-        bytes[6], bytes[7],
-        bytes[8], bytes[9],
-        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    )
-}
+pub use crate::device::get_device_identifier;
 
 pub const BITWARDEN_COMPAT_VERSION: &str = "2026.7.0";
 pub const BITWARDEN_CLIENT_NAME: &str = "desktop";
@@ -4223,6 +4188,143 @@ mod tests {
         for c in id.chars() {
             assert!(c == '-' || c.is_ascii_hexdigit());
         }
+    }
+
+    #[test]
+    fn test_new_device_otp_uses_the_same_identifier_as_the_challenge() {
+        use aes::Aes256;
+        use base64::engine::general_purpose::STANDARD as BASE64;
+        use base64::Engine;
+        use cbc::cipher::block_padding::Pkcs7;
+        use cbc::cipher::BlockEncryptMut;
+        use cbc::cipher::KeyIvInit;
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        use std::sync::{Arc, Mutex};
+
+        let _env = crate::test_support::TestEnv::isolated();
+        let device_root = tempfile::tempdir().unwrap();
+        crate::device::use_fallback_device_sources_for_test(device_root.path());
+
+        let email = "user@example.com";
+        let password = "master_password";
+        let master_key =
+            derive_master_key(email, password, KdfType::Pbkdf2Sha256, 100_000, None, None).unwrap();
+        let sym_key = SymmetricCryptoKey::from_master_key(&master_key);
+        let iv = [3u8; 16];
+        let plaintext = [4u8; 64];
+        type Aes256CbcEnc = cbc::Encryptor<Aes256>;
+        let enc = Aes256CbcEnc::new_from_slices(&sym_key.enc_key, &iv).unwrap();
+        let mut buf = vec![0u8; 128];
+        let ct_len = enc
+            .encrypt_padded_b2b_mut::<Pkcs7>(&plaintext, &mut buf)
+            .unwrap()
+            .len();
+        let ct = &buf[..ct_len];
+        let mut hmac = Hmac::<Sha256>::new_from_slice(sym_key.mac_key.as_ref().unwrap()).unwrap();
+        hmac.update(&iv);
+        hmac.update(ct);
+        let mac = hmac.finalize().into_bytes();
+        let valid_enc_key = format!(
+            "2.{}|{}|{}",
+            BASE64.encode(iv),
+            BASE64.encode(ct),
+            BASE64.encode(mac)
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_url = format!("http://127.0.0.1:{}", port);
+        let challenge_identifier: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let expected_challenge = Arc::clone(&challenge_identifier);
+
+        let handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+
+                if req.contains("POST /identity/accounts/prelogin")
+                    || req.contains("POST /api/accounts/prelogin")
+                    || req.contains("POST /accounts/prelogin")
+                {
+                    let body = r#"{"Kdf":0,"KdfIterations":100000}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    continue;
+                }
+
+                if !req.contains("POST /identity/connect/token") {
+                    continue;
+                }
+
+                let body_text = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let identifier = url::form_urlencoded::parse(body_text.as_bytes())
+                    .find(|(key, _)| key == "deviceIdentifier")
+                    .map(|(_, value)| value.into_owned());
+
+                if !req.contains("newDeviceOtp=654321") {
+                    *expected_challenge.lock().unwrap() = identifier;
+                    let body = r#"{"error":"device_error","error_description":"New device verification required"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    continue;
+                }
+
+                let accepted = expected_challenge.lock().unwrap().as_ref() == identifier.as_ref();
+                let body = if accepted {
+                    format!(
+                        r#"{{"access_token":"token123","expires_in":3600,"token_type":"Bearer","refresh_token":"ref123","Key":"{}"}}"#,
+                        valid_enc_key
+                    )
+                } else {
+                    r#"{"error":"device_error","error_description":"Invalid New Device OTP"}"#
+                        .to_string()
+                };
+                let status = if accepted {
+                    "200 OK"
+                } else {
+                    "400 Bad Request"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                break;
+            }
+        });
+
+        let client = BitwardenApiClient::new(&server_url);
+        let pwd = zeroize::Zeroizing::new(password.to_string());
+
+        let first = client.login_password(email, &pwd, None, None, None);
+        assert!(
+            matches!(first, Err(ApiError::NewDeviceVerificationRequired)),
+            "Expected new-device challenge, got {:?}",
+            first.err()
+        );
+
+        let second = client.login_password(email, &pwd, None, None, Some("654321"));
+        assert!(
+            second.is_ok(),
+            "OTP submission must carry the challenge identifier: {:?}",
+            second.err()
+        );
+
+        let _ = handle.join();
+        crate::device::clear_device_sources_for_test();
     }
 
     #[test]
