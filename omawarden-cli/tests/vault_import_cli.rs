@@ -150,7 +150,10 @@ impl MockBitwardenServer {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        // Generous read timeout: shared CI runners can be slow to
+                        // deliver a request right after a token refresh, and a
+                        // dropped connection surfaces as an opaque network error.
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                         let Some((method, path, body)) = read_http_request(&mut stream) else {
                             continue;
                         };
@@ -820,7 +823,9 @@ fn csv_import_with_folder_override_and_token_renewal() {
     ]);
     assert!(
         out.status.success(),
-        "stderr: {}",
+        "vault import failed (status {:?})\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
     let res: Value = serde_json::from_slice(&out.stdout).unwrap();
