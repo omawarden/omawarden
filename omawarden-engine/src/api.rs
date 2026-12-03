@@ -1949,6 +1949,46 @@ impl BitwardenApiClient {
         Ok(())
     }
 
+    /// Bulk-moves ciphers into an existing Folder (or unfiled when `folder_id` is `None`)
+    /// via `PUT /api/ciphers/move`.
+    /// Enforces RFC 6454 same-origin validation before attaching Bearer authorization.
+    pub fn move_ciphers(
+        &self,
+        access_token: &str,
+        ids: &[String],
+        folder_id: Option<&str>,
+    ) -> Result<(), ApiError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let client = self.get_client()?;
+        let url = format!("{}/ciphers/move", self.urls.api_url);
+        if !crate::attachment::is_same_origin(&self.urls.api_url, &url) {
+            return Err(ApiError::Http(
+                "Cipher move URL failed RFC 6454 same-origin validation".to_string(),
+            ));
+        }
+        let payload = json!({
+            "ids": ids,
+            "folderId": folder_id,
+        });
+        let mut resp = client
+            .put(&url)
+            .header("Authorization", format!("Bearer {}", access_token))
+            .json(&payload)
+            .send()
+            .map_err(ApiError::from)?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = read_response_text(&mut resp, MAX_ERROR_BODY_SIZE)
+                .unwrap_or_else(|e| format!("[body omitted: {}]", e));
+            return Err(ApiError::HttpStatus(status, err_body));
+        }
+
+        Ok(())
+    }
+
     pub fn update_cipher_partial(
         &self,
         access_token: &str,

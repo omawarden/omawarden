@@ -2657,6 +2657,21 @@ impl VaultManager {
             _ => self.renew_for_account(&account, context, session.generation)?,
         };
 
+        let pre_import_cipher_ids: std::collections::HashSet<String> =
+            if plan.existing_folder_moves.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                let storage = self
+                    .storage
+                    .read()
+                    .map_err(|_| "Vault storage lock poisoned.".to_string())?;
+                storage
+                    .ciphers
+                    .iter()
+                    .filter_map(|c| c.get("id").and_then(|v| v.as_str()).map(String::from))
+                    .collect()
+            };
+
         let mut renewed_after_rejection = false;
         loop {
             match client.import_ciphers(&token, &plan.request_payload) {
@@ -2685,6 +2700,91 @@ impl VaultManager {
         // Immediately trigger Vault sync to reconcile local encrypted storage and in-memory index.
         self.sync_with_client(context)
             .map_err(|e| format!("Import succeeded on server, but post-import sync failed: {e}"))?;
+
+        // Bitwarden / Vaultwarden's POST /api/ciphers/import ignores ciphers[i].folderId and only
+        // links newly created folders via folderRelationships. For ciphers targeting pre-existing
+        // folders, match the newly synced ciphers by their unique freshly-encrypted `name`
+        // ciphertext and issue PUT /api/ciphers/move per target folder.
+        if !plan.existing_folder_moves.is_empty() {
+            let expected_moves = plan.existing_folder_moves.len();
+            let mut enc_name_to_folder: std::collections::HashMap<&str, &str> =
+                std::collections::HashMap::with_capacity(expected_moves);
+            for (enc_name, folder_id) in &plan.existing_folder_moves {
+                enc_name_to_folder.insert(enc_name.as_str(), folder_id.as_str());
+            }
+
+            let mut moves_by_folder: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            let mut matched_count = 0usize;
+            {
+                let storage = self
+                    .storage
+                    .read()
+                    .map_err(|_| "Vault storage lock poisoned.".to_string())?;
+                for cipher in &storage.ciphers {
+                    let Some(cid) = cipher.get("id").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if pre_import_cipher_ids.contains(cid) {
+                        continue;
+                    }
+                    let Some(enc_name) = cipher.get("name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if let Some(target_folder_id) = enc_name_to_folder.remove(enc_name) {
+                        moves_by_folder
+                            .entry(target_folder_id.to_string())
+                            .or_default()
+                            .push(cid.to_string());
+                        matched_count += 1;
+                    }
+                }
+            }
+
+            if matched_count != expected_moves {
+                return Err(format!(
+                    "Import succeeded on server, but only {matched_count} of {expected_moves} imported item(s) could be matched after sync for existing-folder assignment."
+                ));
+            }
+
+            const MOVE_BATCH_SIZE: usize = 500;
+            for (folder_id, cipher_ids) in moves_by_folder {
+                for chunk in cipher_ids.chunks(MOVE_BATCH_SIZE) {
+                    let mut move_renewed = false;
+                    loop {
+                        match client.move_ciphers(&token, chunk, Some(&folder_id)) {
+                            Ok(()) => break,
+                            Err(crate::api::ApiError::HttpStatus(status, _))
+                                if !move_renewed
+                                    && (status == reqwest::StatusCode::UNAUTHORIZED
+                                        || status == reqwest::StatusCode::FORBIDDEN) =>
+                            {
+                                move_renewed = true;
+                                token =
+                                    self.renew_for_account(&account, context, session.generation)?;
+                            }
+                            Err(crate::api::ApiError::HttpStatus(status, err_body)) => {
+                                return Err(format!(
+                                    "Import succeeded on server, but moving imported items into existing folder '{folder_id}' failed (HTTP {status}): {err_body}"
+                                ));
+                            }
+                            Err(err) => {
+                                return Err(format!(
+                                    "Import succeeded on server, but moving imported items into existing folder '{folder_id}' failed: {err:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Re-sync so local encrypted storage and in-memory index reflect the moved folderIds.
+            self.sync_with_client(context).map_err(|e| {
+                format!(
+                    "Import and folder assignment succeeded on server, but final sync failed: {e}"
+                )
+            })?;
+        }
 
         Ok(plan.to_summary(false))
     }

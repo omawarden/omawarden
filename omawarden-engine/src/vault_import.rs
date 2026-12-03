@@ -147,6 +147,14 @@ pub struct PlannedVaultImport {
     /// Plaintext cipher names aligned 1:1 with `request_payload["ciphers"]` for server
     /// `validationErrors` index -> item name resolution.
     pub cipher_names: Vec<String>,
+    /// Post-import folder reassignments for ciphers targeting pre-existing Folders.
+    ///
+    /// Bitwarden / Vaultwarden's `POST /api/ciphers/import` ignores `ciphers[i].folderId`
+    /// and only assigns Folders referenced by `folderRelationships` (which index newly
+    /// created entries in `folders[]`). Each pair holds `(encrypted_name, existing_folder_uuid)`
+    /// where `encrypted_name` is the cipher's freshly encrypted `name` `EncString` (unique
+    /// per cipher via its random 128-bit IV), allowing post-sync matching for `PUT /api/ciphers/move`.
+    pub existing_folder_moves: Vec<(String, String)>,
     /// Encrypted `POST /api/ciphers/import` JSON body (`folders`, `ciphers`, `folderRelationships`).
     pub request_payload: Value,
 }
@@ -163,6 +171,10 @@ impl std::fmt::Debug for PlannedVaultImport {
             .field(
                 "cipher_names",
                 &format_args!("<redacted {} entries>", self.cipher_names.len()),
+            )
+            .field(
+                "existing_folder_moves",
+                &format_args!("<redacted {} entries>", self.existing_folder_moves.len()),
             )
             .field("request_payload", &"<redacted encrypted payload>")
             .finish()
@@ -2284,6 +2296,7 @@ pub fn plan_personal_vault_import(
     let mut enc_ciphers = Vec::with_capacity(parsed.ciphers.len());
     let mut folder_relationships = Vec::new();
     let mut cipher_names = Vec::with_capacity(parsed.ciphers.len());
+    let mut existing_folder_moves = Vec::new();
 
     for (cipher_idx, (cipher, assignment)) in parsed
         .ciphers
@@ -2291,22 +2304,26 @@ pub fn plan_personal_vault_import(
         .zip(cipher_assignments.iter())
         .enumerate()
     {
-        let existing_folder_id = match assignment {
-            FolderAssignment::ExistingUuid(uuid) => Some(uuid.as_str()),
+        // Bitwarden / Vaultwarden's POST /api/ciphers/import ignores ciphers[i].folderId
+        // and only links folders via folderRelationships (for newly created folders[]).
+        // Ciphers targeting an existing folder are sent with folderId: null and moved via
+        // PUT /api/ciphers/move after the post-import sync.
+        let enc_cipher = encrypt_cipher_for_import(cipher, None, user_key)?;
+        match assignment {
+            FolderAssignment::ExistingUuid(uuid) => {
+                if let Some(enc_name) = enc_cipher.get("name").and_then(Value::as_str) {
+                    existing_folder_moves.push((enc_name.to_string(), uuid.clone()));
+                }
+            }
             FolderAssignment::NewFolderIdx(folder_idx) => {
                 folder_relationships.push(json!({
                     "key": cipher_idx,
                     "value": folder_idx,
                 }));
-                None
             }
-            FolderAssignment::None => None,
-        };
-        enc_ciphers.push(encrypt_cipher_for_import(
-            cipher,
-            existing_folder_id,
-            user_key,
-        )?);
+            FolderAssignment::None => {}
+        }
+        enc_ciphers.push(enc_cipher);
         cipher_names.push(cipher.name.clone());
     }
 
@@ -2324,6 +2341,7 @@ pub fn plan_personal_vault_import(
         skipped_unsupported: parsed.skipped_unsupported,
         warnings: parsed.warnings,
         cipher_names,
+        existing_folder_moves,
         request_payload,
     })
 }
@@ -2655,15 +2673,30 @@ mod tests {
                 .as_deref(),
             Some("Travel")
         );
-        assert_eq!(
-            plan.request_payload["ciphers"][0]["folderId"].as_str(),
-            Some("existing-uuid-1")
-        );
-        assert_eq!(
-            plan.request_payload["ciphers"][1]["folderId"].as_str(),
-            Some("existing-uuid-2")
-        );
+        assert!(plan.request_payload["ciphers"][0]["folderId"].is_null());
+        assert!(plan.request_payload["ciphers"][1]["folderId"].is_null());
         assert!(plan.request_payload["ciphers"][2]["folderId"].is_null());
+        assert_eq!(plan.existing_folder_moves.len(), 2);
+        assert_eq!(
+            plan.existing_folder_moves[0],
+            (
+                plan.request_payload["ciphers"][0]["name"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                "existing-uuid-1".to_string()
+            )
+        );
+        assert_eq!(
+            plan.existing_folder_moves[1],
+            (
+                plan.request_payload["ciphers"][1]["name"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                "existing-uuid-2".to_string()
+            )
+        );
         assert_eq!(
             plan.request_payload["folderRelationships"],
             json!([{ "key": 2, "value": 0 }])
@@ -2689,8 +2722,16 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
-        for c in plan_existing.request_payload["ciphers"].as_array().unwrap() {
-            assert_eq!(c["folderId"].as_str(), Some("existing-uuid-1"));
+        assert_eq!(plan_existing.existing_folder_moves.len(), 3);
+        for (c, (enc_name, target_fid)) in plan_existing.request_payload["ciphers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(plan_existing.existing_folder_moves.iter())
+        {
+            assert!(c["folderId"].is_null());
+            assert_eq!(c["name"].as_str(), Some(enc_name.as_str()));
+            assert_eq!(target_fid, "existing-uuid-1");
         }
 
         // --folder override matching an existing folder by UUID (not just by name)
@@ -2713,8 +2754,16 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
-        for c in plan_uuid.request_payload["ciphers"].as_array().unwrap() {
-            assert_eq!(c["folderId"].as_str(), Some("existing-uuid-2"));
+        assert_eq!(plan_uuid.existing_folder_moves.len(), 3);
+        for (c, (enc_name, target_fid)) in plan_uuid.request_payload["ciphers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(plan_uuid.existing_folder_moves.iter())
+        {
+            assert!(c["folderId"].is_null());
+            assert_eq!(c["name"].as_str(), Some(enc_name.as_str()));
+            assert_eq!(target_fid, "existing-uuid-2");
         }
 
         // --folder override creating a new folder
