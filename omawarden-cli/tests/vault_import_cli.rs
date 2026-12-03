@@ -59,7 +59,9 @@ struct MockServerState {
     folders: Vec<Value>,
     ciphers: Vec<Value>,
     import_requests: Vec<Value>,
+    move_requests: Vec<Value>,
     import_calls: usize,
+    move_calls: usize,
     sync_calls: usize,
     token_refresh_calls: usize,
     fail_first_import_with_401: bool,
@@ -216,13 +218,40 @@ impl MockBitwardenServer {
                                         next_id.fetch_add(1, Ordering::SeqCst)
                                     );
                                     stored["id"] = json!(cid);
-                                    if let Some(fid) = rel_map.get(&idx) {
-                                        stored["folderId"] = json!(fid);
-                                    }
+                                    // Match real Bitwarden / Vaultwarden behavior:
+                                    // POST /api/ciphers/import ignores ciphers[i].folderId and only
+                                    // links folders via folderRelationships (new folders[]).
+                                    stored["folderId"] = match rel_map.get(&idx) {
+                                        Some(fid) => json!(fid),
+                                        None => Value::Null,
+                                    };
                                     st.ciphers.push(stored);
                                 }
                             }
 
+                            write_http_response(&mut stream, 200, "OK", "");
+                        } else if method == "PUT" && path == "/api/ciphers/move" {
+                            st.move_calls += 1;
+                            let payload: Value = serde_json::from_slice(&body).unwrap();
+                            st.move_requests.push(payload.clone());
+                            let target_folder =
+                                payload.get("folderId").cloned().unwrap_or(Value::Null);
+                            let ids: std::collections::HashSet<String> = payload
+                                .get("ids")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str().map(String::from))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            for c in &mut st.ciphers {
+                                if let Some(cid) = c.get("id").and_then(Value::as_str) {
+                                    if ids.contains(cid) {
+                                        c["folderId"] = target_folder.clone();
+                                    }
+                                }
+                            }
                             write_http_response(&mut stream, 200, "OK", "");
                         } else if method == "GET" && path.starts_with("/api/sync") {
                             st.sync_calls += 1;
@@ -777,11 +806,12 @@ fn plaintext_json_import_reconciles_folders_normalizes_and_syncs_vault() {
     assert_eq!(res["folders_created"], 1);
     assert_eq!(res["skipped_unsupported"].as_array().unwrap().len(), 1);
 
-    // Inspect the encrypted POST /api/ciphers/import payload
+    // Inspect the encrypted POST /api/ciphers/import payload and follow-up PUT /api/ciphers/move
     {
         let st = env.server.state.lock().unwrap();
         assert_eq!(st.import_calls, 1);
-        assert_eq!(st.sync_calls, 1);
+        assert_eq!(st.move_calls, 1);
+        assert_eq!(st.sync_calls, 2);
         let req = &st.import_requests[0];
         assert_eq!(req["folders"].as_array().unwrap().len(), 1);
         assert_eq!(
@@ -789,7 +819,7 @@ fn plaintext_json_import_reconciles_folders_normalizes_and_syncs_vault() {
             Some("Infra")
         );
         assert_eq!(req["ciphers"][0]["organizationId"], Value::Null);
-        assert_eq!(req["ciphers"][0]["folderId"], "existing-folder-work-0001");
+        assert_eq!(req["ciphers"][0]["folderId"], Value::Null);
         assert_eq!(
             req["ciphers"][0]["passwordHistory"]
                 .as_array()
@@ -802,14 +832,33 @@ fn plaintext_json_import_reconciles_folders_normalizes_and_syncs_vault() {
             req["folderRelationships"],
             json!([{ "key": 1, "value": 0 }])
         );
+        assert_eq!(st.move_requests[0]["folderId"], "existing-folder-work-0001");
+        assert_eq!(st.move_requests[0]["ids"].as_array().unwrap().len(), 1);
     }
 
-    // Post-import sync made newly imported items immediately visible in vault list/search/get!
+    // Post-import sync made newly imported items immediately visible in vault list/search/get
+    // with their reconciled folder assignments intact!
     let list_out = env.run_cli(&["vault", "list"]);
     assert!(list_out.status.success());
     let list_text = String::from_utf8_lossy(&list_out.stdout);
     assert!(list_text.contains("Imported GitHub"), "list: {list_text}");
     assert!(list_text.contains("Prod SSH Key"), "list: {list_text}");
+    let listed: Vec<Value> = serde_json::from_slice(&list_out.stdout).unwrap();
+    let github_item = listed
+        .iter()
+        .find(|i| i["name"] == "Imported GitHub")
+        .unwrap();
+    assert_eq!(
+        github_item["folder_id"].as_str(),
+        Some("existing-folder-work-0001")
+    );
+    let ssh_item = listed.iter().find(|i| i["name"] == "Prod SSH Key").unwrap();
+    assert!(
+        ssh_item["folder_id"]
+            .as_str()
+            .is_some_and(|fid| fid.starts_with("imported-folder-")),
+        "expected newly created folder id on Prod SSH Key: {ssh_item}"
+    );
 
     let search_out = env.run_cli(&["vault", "search", "Imported GitHub"]);
     assert!(search_out.status.success());
@@ -1573,4 +1622,71 @@ fn full_four_format_export_import_round_trip() {
     let st = env.server.state.lock().unwrap();
     assert_eq!(st.import_calls, 5);
     assert_eq!(st.sync_calls, 5);
+}
+
+#[test]
+fn cli_import_into_existing_folder_moves_imported_ciphers_after_sync() {
+    let env = TestImportEnv::new(true);
+    let import_path = env.temp.path().join("existing-folder.json");
+    let import_json = json!({
+        "encrypted": false,
+        "folders": [],
+        "items": [
+            {
+                "type": 1,
+                "name": "Duplicate Name",
+                "login": { "username": "first", "password": "pw1" }
+            },
+            {
+                "type": 1,
+                "name": "Duplicate Name",
+                "login": { "username": "second", "password": "pw2" }
+            }
+        ]
+    });
+    fs::write(&import_path, serde_json::to_string(&import_json).unwrap()).unwrap();
+
+    // Case 1: --folder <existing-uuid>
+    let out = env.run_cli(&[
+        "vault",
+        "import",
+        import_path.to_str().unwrap(),
+        "--folder",
+        "existing-folder-work-0001",
+        "--yes",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let res: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["cipher_count"], 2);
+    assert_eq!(res["folders_reused"], 1);
+    assert_eq!(res["folders_created"], 0);
+
+    // Verify both imported items actually have folder_id = existing-folder-work-0001
+    let list_out = env.run_cli(&["vault", "list"]);
+    assert!(list_out.status.success());
+    let items: Vec<Value> = serde_json::from_slice(&list_out.stdout).unwrap();
+    let imported: Vec<&Value> = items
+        .iter()
+        .filter(|i| i["name"] == "Duplicate Name")
+        .collect();
+    assert_eq!(imported.len(), 2, "expected 2 imported items: {items:?}");
+    for item in &imported {
+        assert_eq!(
+            item["folder_id"].as_str(),
+            Some("existing-folder-work-0001"),
+            "imported item lost its existing folder assignment: {item}"
+        );
+    }
+
+    // Verify PUT /api/ciphers/move was issued with both newly created cipher IDs
+    let st = env.server.state.lock().unwrap();
+    assert_eq!(st.move_calls, 1);
+    assert_eq!(st.move_requests[0]["folderId"], "existing-folder-work-0001");
+    assert_eq!(st.move_requests[0]["ids"].as_array().unwrap().len(), 2);
 }
