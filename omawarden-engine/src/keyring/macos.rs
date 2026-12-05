@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::credential_slots::CredentialSlot;
 use crate::logging::sanitize_log_message;
@@ -214,12 +215,23 @@ pub fn unlock_macos_keychain() -> KeychainReadiness {
     MacOsKeychainProvider::new().unlock_keychain()
 }
 
+/// Unlocks the macOS default login Keychain directly using the caller-supplied login password.
+///
+/// Unlike [`unlock_macos_keychain`], this invokes `SecKeychainUnlock(..., use_password = true)`
+/// without requiring a macOS GUI prompt, so it works in both `Aqua` and non-interactive
+/// `Background` sessions. The password buffer is zeroized immediately after the call and never
+/// logged. On non-macOS hosts, returns `Unsupported`.
+pub fn unlock_macos_keychain_with_password(password: &str) -> KeychainReadiness {
+    MacOsKeychainProvider::new().unlock_keychain_with_password(password)
+}
+
 /// Low-level Keychain operations abstraction allowing `MacOsKeychainProvider`
 /// to use native `Security.framework` FFI on macOS while remaining deterministically
 /// testable on non-macOS CI hosts.
 pub(crate) trait KeychainBackend: Send + Sync {
     fn probe_readiness(&self) -> KeychainReadiness;
     fn unlock_interactive(&self) -> Result<(), i32>;
+    fn unlock_with_password(&self, password: &[u8]) -> Result<(), i32>;
     fn add(&self, service: &str, account: &str, label: &str, secret: &[u8]) -> Result<(), i32>;
     fn update(&self, service: &str, account: &str, label: &str, secret: &[u8]) -> Result<(), i32>;
     fn get(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, i32>;
@@ -234,7 +246,7 @@ mod security_ffi {
 
     use super::{
         classify_keychain_probe, KeychainBackend, KeychainReadiness, RawKeychainProbe,
-        ERR_SEC_ITEM_NOT_FOUND, ERR_SEC_SUCCESS,
+        ERR_SEC_AUTH_FAILED, ERR_SEC_ITEM_NOT_FOUND, ERR_SEC_SUCCESS,
     };
 
     type CFTypeRef = *const c_void;
@@ -459,6 +471,27 @@ mod security_ffi {
             }
         }
 
+        fn unlock_with_password(&self, password: &[u8]) -> Result<(), i32> {
+            let Ok(len) = u32::try_from(password.len()) else {
+                return Err(ERR_SEC_AUTH_FAILED);
+            };
+            unsafe {
+                let mut kc: SecKeychainRef = ptr::null();
+                let copy_status = SecKeychainCopyDefault(&mut kc);
+                if copy_status != ERR_SEC_SUCCESS || kc.is_null() {
+                    return Err(copy_status);
+                }
+                let _kc_guard = CfGuard(kc);
+
+                let status = SecKeychainUnlock(kc, len, password.as_ptr() as *const c_void, 1);
+                if status == ERR_SEC_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(status)
+                }
+            }
+        }
+
         fn add(&self, service: &str, account: &str, label: &str, secret: &[u8]) -> Result<(), i32> {
             unsafe {
                 let svc = cf_string(service).ok_or(-1)?;
@@ -624,6 +657,10 @@ mod security_ffi {
             Err(-1)
         }
 
+        fn unlock_with_password(&self, _password: &[u8]) -> Result<(), i32> {
+            Err(-1)
+        }
+
         fn add(
             &self,
             _service: &str,
@@ -747,6 +784,64 @@ impl MacOsKeychainProvider {
                         "macOS Keychain unlock failed ({}).",
                         format_os_status(status)
                     ),
+                )
+            }
+        }
+    }
+
+    /// Unlocks the macOS default login Keychain using the supplied password without requiring
+    /// a system GUI prompt (works in both `Aqua` and non-interactive `Background` sessions).
+    pub fn unlock_keychain_with_password(&self, password: &str) -> KeychainReadiness {
+        let secret = Zeroizing::new(password.as_bytes().to_vec());
+        let current = self.backend.probe_readiness();
+        match current.state {
+            KeychainReadinessState::Ready | KeychainReadinessState::Unsupported => return current,
+            KeychainReadinessState::Locked | KeychainReadinessState::InteractionNotAllowed => {}
+        }
+
+        let preserve_state = |os_status: Option<i32>, detail: String| match current.state {
+            KeychainReadinessState::InteractionNotAllowed => {
+                KeychainReadiness::interaction_not_allowed(os_status, detail)
+            }
+            _ => KeychainReadiness::locked(os_status, detail),
+        };
+
+        if secret.is_empty() {
+            return preserve_state(
+                current.os_status,
+                "Enter your macOS login password to unlock the login Keychain.".to_string(),
+            );
+        }
+
+        match self.backend.unlock_with_password(&secret) {
+            Ok(()) => {
+                self.clear_last_error();
+                self.backend.probe_readiness()
+            }
+            Err(ERR_SEC_AUTH_FAILED) => {
+                let formatted = format_os_status(ERR_SEC_AUTH_FAILED);
+                crate::log_warn!(
+                    "omawarden:keyring",
+                    "macOS Keychain password unlock failed: {}",
+                    formatted
+                );
+                preserve_state(
+                    Some(ERR_SEC_AUTH_FAILED),
+                    format!(
+                        "Incorrect macOS login password ({formatted}). Try again to unlock the login Keychain."
+                    ),
+                )
+            }
+            Err(status) => {
+                let formatted = format_os_status(status);
+                crate::log_error!(
+                    "omawarden:keyring",
+                    "macOS Keychain password unlock failed: {}",
+                    formatted
+                );
+                preserve_state(
+                    Some(status),
+                    format!("macOS Keychain unlock failed ({formatted})."),
                 )
             }
         }
@@ -1055,6 +1150,7 @@ mod tests {
         items: BTreeMap<(String, String), (String, Vec<u8>)>,
         probe: RawKeychainProbe,
         unlock_result: Result<(), i32>,
+        expected_password: Option<Vec<u8>>,
         unlock_calls: usize,
         write_calls: usize,
         get_calls: usize,
@@ -1077,6 +1173,7 @@ mod tests {
                     items: BTreeMap::new(),
                     probe: RawKeychainProbe::Unlocked,
                     unlock_result: Ok(()),
+                    expected_password: None,
                     unlock_calls: 0,
                     write_calls: 0,
                     get_calls: 0,
@@ -1096,6 +1193,10 @@ mod tests {
 
         fn set_unlock_result(&self, result: Result<(), i32>) {
             self.state.lock().unwrap().unlock_result = result;
+        }
+
+        fn set_expected_password(&self, password: Option<&str>) {
+            self.state.lock().unwrap().expected_password = password.map(|s| s.as_bytes().to_vec());
         }
 
         fn unlock_calls(&self) -> usize {
@@ -1153,6 +1254,21 @@ mod tests {
         fn unlock_interactive(&self) -> Result<(), i32> {
             let mut st = self.state.lock().unwrap();
             st.unlock_calls += 1;
+            let res = st.unlock_result;
+            if res.is_ok() {
+                st.probe = RawKeychainProbe::Unlocked;
+            }
+            res
+        }
+
+        fn unlock_with_password(&self, password: &[u8]) -> Result<(), i32> {
+            let mut st = self.state.lock().unwrap();
+            st.unlock_calls += 1;
+            if let Some(expected) = st.expected_password.as_ref() {
+                if password != expected.as_slice() {
+                    return Err(ERR_SEC_AUTH_FAILED);
+                }
+            }
             let res = st.unlock_result;
             if res.is_ok() {
                 st.probe = RawKeychainProbe::Unlocked;
@@ -1783,5 +1899,42 @@ mod tests {
         assert_eq!(backend.get_calls(), 0);
         assert_eq!(backend.delete_calls(), 0);
         assert_eq!(backend.unlock_calls(), 0);
+    }
+
+    #[test]
+    fn test_macos_keychain_unlock_with_password_in_background_session() {
+        let backend = Arc::new(InMemoryKeychainBackend::new());
+        backend.set_probe(RawKeychainProbe::Locked {
+            interaction_allowed: true,
+            has_graphic_access: false,
+        });
+        backend.set_expected_password(Some("correct-login-pass"));
+        let provider = MacOsKeychainProvider::with_backend(backend.clone());
+
+        // Empty password stays InteractionNotAllowed without calling Security.framework.
+        let empty = provider.unlock_keychain_with_password("");
+        assert_eq!(empty.state, KeychainReadinessState::InteractionNotAllowed);
+        assert!(empty.detail.contains("login password"));
+        assert_eq!(backend.unlock_calls(), 0);
+
+        // Wrong password returns -25293, preserves InteractionNotAllowed, and never logs the secret.
+        let (wrong, logs) = crate::logging::capture_logs(|| {
+            provider.unlock_keychain_with_password("wrong-secret!")
+        });
+        assert_eq!(wrong.state, KeychainReadinessState::InteractionNotAllowed);
+        assert_eq!(wrong.os_status, Some(ERR_SEC_AUTH_FAILED));
+        assert!(wrong.detail.contains("Incorrect macOS login password"));
+        assert!(logs
+            .iter()
+            .all(|(_, _, msg)| !msg.contains("wrong-secret!")));
+        assert!(logs
+            .iter()
+            .any(|(_, target, msg)| target == "omawarden:keyring" && msg.contains("-25293")));
+
+        // Correct password transitions directly to Ready even in a Background session.
+        let unlocked = provider.unlock_keychain_with_password("correct-login-pass");
+        assert_eq!(unlocked.state, KeychainReadinessState::Ready);
+        assert!(unlocked.is_ready());
+        assert_eq!(backend.unlock_calls(), 2);
     }
 }
