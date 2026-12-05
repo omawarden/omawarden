@@ -2584,6 +2584,10 @@ esac
                 Err(ERR_SEC_INTERACTION_NOT_ALLOWED)
             }
 
+            fn unlock_with_password(&self, _: &[u8]) -> Result<(), i32> {
+                Err(crate::keyring::ERR_SEC_AUTH_FAILED)
+            }
+
             fn add(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), i32> {
                 Err(ERR_SEC_INTERACTION_NOT_ALLOWED)
             }

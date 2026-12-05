@@ -5,9 +5,10 @@ pub mod secret_tool;
 
 pub use macos::{
     describe_os_status, format_os_status, probe_macos_keychain_readiness, unlock_macos_keychain,
-    KeychainReadiness, KeychainReadinessState, MacOsKeychainProvider, ERR_SEC_AUTH_FAILED,
-    ERR_SEC_DUPLICATE_ITEM, ERR_SEC_INTERACTION_NOT_ALLOWED, ERR_SEC_INVALID_OWNER_EDIT,
-    ERR_SEC_ITEM_NOT_FOUND, ERR_SEC_NO_DEFAULT_KEYCHAIN, ERR_SEC_SUCCESS, ERR_SEC_USER_CANCELED,
+    unlock_macos_keychain_with_password, KeychainReadiness, KeychainReadinessState,
+    MacOsKeychainProvider, ERR_SEC_AUTH_FAILED, ERR_SEC_DUPLICATE_ITEM,
+    ERR_SEC_INTERACTION_NOT_ALLOWED, ERR_SEC_INVALID_OWNER_EDIT, ERR_SEC_ITEM_NOT_FOUND,
+    ERR_SEC_NO_DEFAULT_KEYCHAIN, ERR_SEC_SUCCESS, ERR_SEC_USER_CANCELED,
     MACOS_KEYCHAIN_UNLOCK_COMMAND,
 };
 pub use mock::MockKeyringProvider;
