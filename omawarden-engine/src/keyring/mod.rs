@@ -3,7 +3,13 @@ pub mod mock;
 pub mod provider;
 pub mod secret_tool;
 
-pub use macos::MacOsKeychainProvider;
+pub use macos::{
+    describe_os_status, format_os_status, probe_macos_keychain_readiness, unlock_macos_keychain,
+    KeychainReadiness, KeychainReadinessState, MacOsKeychainProvider, ERR_SEC_AUTH_FAILED,
+    ERR_SEC_DUPLICATE_ITEM, ERR_SEC_INTERACTION_NOT_ALLOWED, ERR_SEC_INVALID_OWNER_EDIT,
+    ERR_SEC_ITEM_NOT_FOUND, ERR_SEC_NO_DEFAULT_KEYCHAIN, ERR_SEC_SUCCESS, ERR_SEC_USER_CANCELED,
+    MACOS_KEYCHAIN_UNLOCK_COMMAND,
+};
 pub use mock::MockKeyringProvider;
 pub use provider::{resolve_provider, KeyringProvider, UnavailableKeyringProvider};
 pub use secret_tool::SecretToolKeyringProvider;
@@ -78,6 +84,14 @@ impl KeyringManager {
 
     pub fn unavailable_reason(&self) -> Option<String> {
         self.provider.unavailable_reason()
+    }
+
+    pub fn keychain_readiness(&self) -> KeychainReadiness {
+        self.provider.keychain_readiness()
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.provider.last_error()
     }
 
     fn store(

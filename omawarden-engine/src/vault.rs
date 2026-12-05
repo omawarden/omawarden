@@ -2358,12 +2358,29 @@ impl VaultManager {
             }
         }
 
-        crate::log_error!(
-            "omawarden:vault",
-            "Keyring not available or failed to store renewed tokens. Locking session."
-        );
+        let detail = self
+            .keyring_mgr
+            .last_error()
+            .or_else(|| self.keyring_mgr.unavailable_reason());
+        if let Some(ref detail) = detail {
+            crate::log_error!(
+                "omawarden:vault",
+                "Keyring not available or failed to store renewed tokens ({}). Locking session.",
+                detail
+            );
+        } else {
+            crate::log_error!(
+                "omawarden:vault",
+                "Keyring not available or failed to store renewed tokens. Locking session."
+            );
+        }
         self.revoke_account(storage, generation);
-        Err("Failed to store renewed credentials in the keyring".into())
+        match detail {
+            Some(detail) => Err(format!(
+                "Failed to store renewed credentials in the keyring: {detail}"
+            )),
+            None => Err("Failed to store renewed credentials in the keyring".into()),
+        }
     }
 
     fn purge_credentials_and_lock(&self, expected: &VaultStorage, generation: u64) {
