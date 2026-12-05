@@ -103,7 +103,7 @@ impl KeychainReadiness {
 
 /// Raw passive probe facts collected from `Security.framework` without writing or prompting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) enum RawKeychainProbe {
     Unsupported,
     CopyDefaultFailed(i32),
