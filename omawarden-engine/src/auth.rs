@@ -280,6 +280,25 @@ impl AuthManager {
         }
     }
 
+    fn keyring_unavailable_error(&self) -> String {
+        let readiness = self.keyring_mgr.keychain_readiness();
+        match readiness.state {
+            crate::keyring::KeychainReadinessState::InteractionNotAllowed
+            | crate::keyring::KeychainReadinessState::Locked => format!(
+                "{} Keyring is required to securely store authentication tokens.",
+                readiness.detail
+            ),
+            _ => "System keyring is not available. Keyring is required to securely store authentication tokens.".to_string(),
+        }
+    }
+
+    fn keyring_store_error(&self, base: &str) -> String {
+        match self.keyring_mgr.last_error() {
+            Some(detail) => format!("{base} {detail}"),
+            None => base.to_string(),
+        }
+    }
+
     fn publish_login(
         &self,
         connection: LoginConnection,
@@ -295,25 +314,31 @@ impl AuthManager {
             .lease_candidate(&credential_id)
             .map_err(|_| "Cannot track the candidate credentials")?;
         let candidate = self.keyring_mgr.for_storage(storage).with_lease(&lease);
-        let prepared = (|| {
+        let prepared: Result<(), String> = (|| {
             if !candidate.store_token(KIND_ACCESS_TOKEN, access_token) {
-                return Err("Failed to store access token in system keyring.");
+                return Err(
+                    self.keyring_store_error("Failed to store access token in system keyring.")
+                );
             }
             if refresh_token.is_some_and(|token| !candidate.store_token(KIND_REFRESH_TOKEN, token))
             {
-                return Err("Failed to store refresh token in system keyring.");
+                return Err(
+                    self.keyring_store_error("Failed to store refresh token in system keyring.")
+                );
             }
             if api_secret.is_some_and(|secret| !candidate.store_token(KIND_API_SECRET, secret)) {
-                return Err("Failed to store API secret in system keyring.");
+                return Err(
+                    self.keyring_store_error("Failed to store API secret in system keyring.")
+                );
             }
 
             lease
                 .write_candidate(storage)
-                .map_err(|_| "Cannot stage the login snapshot")
+                .map_err(|_| "Cannot stage the login snapshot".to_string())
         })();
         let publication = match prepared {
             Ok(()) => connection.activate(&self.storage_mgr),
-            Err(error) => Err(ActivationError::Rejected(error.into())),
+            Err(error) => Err(ActivationError::Rejected(error)),
         };
         drop(lease);
         match publication {
@@ -488,13 +513,13 @@ impl AuthManager {
             email
         );
         if !self.keyring_mgr.is_available() {
-            let err_msg = "System keyring is not available. Keyring is required to securely store authentication tokens.";
+            let err_msg = self.keyring_unavailable_error();
             crate::log_error!("omawarden:auth", "{}", err_msg);
             return AuthResult {
                 ok: false,
                 status: Some("unauthenticated".to_string()),
                 session: None,
-                error: Some(err_msg.to_string()),
+                error: Some(err_msg),
                 two_factor_required: None,
                 two_factor_providers: None,
                 two_factor_provider: None,
@@ -676,13 +701,13 @@ impl AuthManager {
         };
 
         if !self.keyring_mgr.is_available() {
-            let err_msg = "System keyring is not available. Keyring is required to securely store authentication tokens.";
+            let err_msg = self.keyring_unavailable_error();
             crate::log_error!("omawarden:auth", "{}", err_msg);
             return AuthResult {
                 ok: false,
                 status: Some("unauthenticated".to_string()),
                 session: None,
-                error: Some(err_msg.to_string()),
+                error: Some(err_msg),
                 two_factor_required: None,
                 two_factor_providers: None,
                 ..Default::default()
@@ -809,13 +834,13 @@ impl AuthManager {
             client_id
         );
         if !self.keyring_mgr.is_available() {
-            let err_msg = "System keyring is not available. Keyring is required to securely store authentication tokens.";
+            let err_msg = self.keyring_unavailable_error();
             crate::log_error!("omawarden:auth", "{}", err_msg);
             return AuthResult {
                 ok: false,
                 status: Some("unauthenticated".to_string()),
                 session: None,
-                error: Some(err_msg.to_string()),
+                error: Some(err_msg),
                 ..Default::default()
             };
         }
@@ -854,13 +879,13 @@ impl AuthManager {
         };
 
         if !self.keyring_mgr.is_available() {
-            let err_msg = "System keyring is not available. Keyring is required to securely store authentication tokens.";
+            let err_msg = self.keyring_unavailable_error();
             crate::log_error!("omawarden:auth", "{}", err_msg);
             return AuthResult {
                 ok: false,
                 status: Some("unauthenticated".to_string()),
                 session: None,
-                error: Some(err_msg.to_string()),
+                error: Some(err_msg),
                 ..Default::default()
             };
         }
@@ -2520,6 +2545,156 @@ esac
             assert!(!raw.contains("synthetic_bearer_token_123"));
             assert!(!raw.contains("synthetic_refresh_token_456"));
         }
+
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn test_login_macos_keychain_interaction_not_allowed_surfaces_os_status() {
+        let _environment = crate::test_support::TestEnv::isolated();
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::thread;
+
+        use crate::keyring::macos::{
+            KeychainBackend, KeychainReadiness, MacOsKeychainProvider,
+            ERR_SEC_INTERACTION_NOT_ALLOWED, MACOS_KEYCHAIN_UNLOCK_COMMAND,
+        };
+
+        struct InteractionNotAllowedBackend {
+            ready_on_probe: bool,
+        }
+
+        impl KeychainBackend for InteractionNotAllowedBackend {
+            fn probe_readiness(&self) -> KeychainReadiness {
+                if self.ready_on_probe {
+                    KeychainReadiness::ready("ready")
+                } else {
+                    KeychainReadiness::interaction_not_allowed(
+                        Some(ERR_SEC_INTERACTION_NOT_ALLOWED),
+                        format!(
+                            "macOS Keychain is locked in a non-interactive background session (OSStatus -25308 (User interaction is not allowed.)). Unlock it in a terminal with: {MACOS_KEYCHAIN_UNLOCK_COMMAND}"
+                        ),
+                    )
+                }
+            }
+
+            fn unlock_interactive(&self) -> Result<(), i32> {
+                Err(ERR_SEC_INTERACTION_NOT_ALLOWED)
+            }
+
+            fn add(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), i32> {
+                Err(ERR_SEC_INTERACTION_NOT_ALLOWED)
+            }
+
+            fn update(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), i32> {
+                Err(ERR_SEC_INTERACTION_NOT_ALLOWED)
+            }
+
+            fn get(&self, _: &str, _: &str) -> Result<Option<Vec<u8>>, i32> {
+                Err(ERR_SEC_INTERACTION_NOT_ALLOWED)
+            }
+
+            fn delete(&self, _: &str, _: Option<&str>) -> Result<(), i32> {
+                Ok(())
+            }
+
+            fn has_any(&self, _: &str) -> Result<bool, i32> {
+                Ok(false)
+            }
+        }
+
+        // Case 1: Pre-login readiness is interactionNotAllowed (-25308)
+        let dir = tempdir().unwrap();
+        let storage_mgr = StorageManager::new(dir.path().join("data_bg.json"));
+        let bg_provider = Arc::new(MacOsKeychainProvider::with_backend(Arc::new(
+            InteractionNotAllowedBackend {
+                ready_on_probe: false,
+            },
+        )));
+        let auth_bg = AuthManager::new(
+            "https://vault.example.com",
+            Some(storage_mgr),
+            Some(KeyringManager::with_provider(bg_provider)),
+        );
+        let res_bg = auth_bg.login_password("test@example.com", "password", None, None, None);
+        assert!(!res_bg.ok);
+        let err_bg = res_bg.error.as_deref().unwrap_or("");
+        assert!(err_bg.contains("-25308"), "expected -25308, got: {err_bg}");
+        assert!(
+            err_bg.contains(MACOS_KEYCHAIN_UNLOCK_COMMAND),
+            "expected unlock command, got: {err_bg}"
+        );
+
+        // Case 2: Mid-session write fails with -25308 during publish_login
+        let storage_mgr_mid = StorageManager::new(dir.path().join("data_mid.json"));
+        let mid_provider = Arc::new(MacOsKeychainProvider::with_backend(Arc::new(
+            InteractionNotAllowedBackend {
+                ready_on_probe: true,
+            },
+        )));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_url = format!("http://127.0.0.1:{port}");
+
+        let handle = thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok(mut stream) = crate::test_support::accept_tcp_bounded(
+                    &listener,
+                    crate::test_support::MOCK_IO_TIMEOUT,
+                ) else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("POST /identity/connect/token") {
+                    let body = r#"{"access_token":"synthetic_mid_token_999","token_type":"Bearer","Key":"2.dummy_iv|dummy_ct|dummy_mac"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if req.contains("GET /api/sync") {
+                    let body = r#"{"ciphers":[],"folders":[],"collections":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                }
+            }
+        });
+
+        let auth_mid = AuthManager::new(
+            &server_url,
+            Some(storage_mgr_mid),
+            Some(KeyringManager::with_provider(mid_provider)),
+        );
+        let _daemon = crate::test_support::TestDaemon::for_auth(&auth_mid);
+        let res_mid = auth_mid.login_apikey("client.id", "client_secret");
+        assert!(!res_mid.ok);
+        let err_mid = res_mid.error.as_deref().unwrap_or("");
+        assert!(
+            err_mid.contains("Failed to store access token in system keyring"),
+            "got: {err_mid}"
+        );
+        assert!(
+            err_mid.contains("-25308"),
+            "expected -25308, got: {err_mid}"
+        );
+        assert!(
+            err_mid.contains(MACOS_KEYCHAIN_UNLOCK_COMMAND),
+            "expected unlock command, got: {err_mid}"
+        );
+        assert!(
+            !err_mid.contains("synthetic_mid_token_999"),
+            "token must never leak into error: {err_mid}"
+        );
 
         let _ = handle.join();
     }

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use crate::credential_slots::CredentialSlot;
 
-use super::macos::MacOsKeychainProvider;
+use super::macos::{KeychainReadiness, MacOsKeychainProvider};
 use super::mock::MockKeyringProvider;
 use super::secret_tool::SecretToolKeyringProvider;
 
@@ -28,6 +28,18 @@ pub trait KeyringProvider: Send + Sync {
                 self.name()
             ))
         }
+    }
+
+    /// Returns structured macOS Keychain readiness when backed by the macOS Keychain
+    /// provider, or `KeychainReadinessState::Unsupported` on other providers/platforms.
+    fn keychain_readiness(&self) -> KeychainReadiness {
+        KeychainReadiness::unsupported()
+    }
+
+    /// Returns the most recent sanitized provider error (e.g., macOS Keychain `OSStatus`),
+    /// if the previous operation failed.
+    fn last_error(&self) -> Option<String> {
+        None
     }
 
     /// Persists a secret indexed by key-value attribute pairs (`[k1, v1, k2, v2, ...]`).
