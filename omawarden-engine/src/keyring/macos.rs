@@ -142,6 +142,15 @@ pub fn format_os_status(status: i32) -> String {
     format!("OSStatus {status} ({})", describe_os_status(status))
 }
 
+/// Canonical guidance for non-interactive background sessions (`OSStatus -25308`).
+fn interaction_not_allowed_guidance() -> String {
+    format!(
+        "macOS Keychain cannot prompt in a non-interactive background session ({}). Unlock it in a terminal with: {}",
+        format_os_status(ERR_SEC_INTERACTION_NOT_ALLOWED),
+        MACOS_KEYCHAIN_UNLOCK_COMMAND
+    )
+}
+
 /// Classifies raw passive Keychain probe facts into a structured `KeychainReadiness`.
 pub(crate) fn classify_keychain_probe(probe: RawKeychainProbe) -> KeychainReadiness {
     match probe {
@@ -153,11 +162,7 @@ pub(crate) fn classify_keychain_probe(probe: RawKeychainProbe) -> KeychainReadin
         | RawKeychainProbe::GetStatusFailed(ERR_SEC_INTERACTION_NOT_ALLOWED) => {
             KeychainReadiness::interaction_not_allowed(
                 Some(ERR_SEC_INTERACTION_NOT_ALLOWED),
-                format!(
-                    "macOS Keychain cannot prompt in a non-interactive background session ({}). Unlock it in a terminal with: {}",
-                    format_os_status(ERR_SEC_INTERACTION_NOT_ALLOWED),
-                    MACOS_KEYCHAIN_UNLOCK_COMMAND
-                ),
+                interaction_not_allowed_guidance(),
             )
         }
         RawKeychainProbe::CopyDefaultFailed(status) => KeychainReadiness::locked(
@@ -181,11 +186,7 @@ pub(crate) fn classify_keychain_probe(probe: RawKeychainProbe) -> KeychainReadin
             if !interaction_allowed || !has_graphic_access {
                 KeychainReadiness::interaction_not_allowed(
                     Some(ERR_SEC_INTERACTION_NOT_ALLOWED),
-                    format!(
-                        "macOS Keychain is locked in a non-interactive background session ({}). Unlock it in a terminal with: {}",
-                        format_os_status(ERR_SEC_INTERACTION_NOT_ALLOWED),
-                        MACOS_KEYCHAIN_UNLOCK_COMMAND
-                    ),
+                    interaction_not_allowed_guidance(),
                 )
             } else {
                 KeychainReadiness::locked(
@@ -731,11 +732,7 @@ impl MacOsKeychainProvider {
                 );
                 KeychainReadiness::interaction_not_allowed(
                     Some(ERR_SEC_INTERACTION_NOT_ALLOWED),
-                    format!(
-                        "macOS Keychain cannot prompt in a non-interactive background session ({}). Unlock it in a terminal with: {}",
-                        format_os_status(ERR_SEC_INTERACTION_NOT_ALLOWED),
-                        MACOS_KEYCHAIN_UNLOCK_COMMAND
-                    ),
+                    interaction_not_allowed_guidance(),
                 )
             }
             Err(status) => {
@@ -771,6 +768,28 @@ impl MacOsKeychainProvider {
         }
     }
 
+    fn ensure_ready(&self, operation: &str) -> bool {
+        let readiness = self.probe_readiness();
+        if readiness.is_ready() {
+            return true;
+        }
+        if let Some(status) = readiness.os_status {
+            self.record_operation_error(operation, status);
+        } else {
+            let detail = sanitize_log_message(&readiness.detail);
+            crate::log_warn!(
+                "omawarden:keyring",
+                "macOS Keychain {} skipped: {}",
+                operation,
+                detail
+            );
+            if let Ok(mut guard) = self.last_error.lock() {
+                *guard = Some(detail);
+            }
+        }
+        false
+    }
+
     fn record_operation_error(&self, op: &str, status: i32) -> String {
         let formatted = format_os_status(status);
         crate::log_error!(
@@ -780,9 +799,7 @@ impl MacOsKeychainProvider {
             formatted
         );
         let msg = match status {
-            ERR_SEC_INTERACTION_NOT_ALLOWED => format!(
-                "macOS Keychain cannot prompt in a non-interactive background session ({formatted}). Unlock it in a terminal with: {MACOS_KEYCHAIN_UNLOCK_COMMAND}"
-            ),
+            ERR_SEC_INTERACTION_NOT_ALLOWED => interaction_not_allowed_guidance(),
             ERR_SEC_USER_CANCELED => format!("macOS Keychain {op} was canceled ({formatted})."),
             _ => format!("macOS Keychain {op} failed ({formatted})."),
         };
@@ -921,13 +938,7 @@ impl KeyringProvider for MacOsKeychainProvider {
         if secret.is_empty() {
             return false;
         }
-        let readiness = self.probe_readiness();
-        if !readiness.is_ready() {
-            if let Some(status) = readiness.os_status {
-                self.record_operation_error("store", status);
-            } else if let Ok(mut guard) = self.last_error.lock() {
-                *guard = Some(readiness.detail);
-            }
+        if !self.ensure_ready("store") {
             return false;
         }
         let Some((service, Some(account))) = map_keychain_attributes(attributes) else {
@@ -948,11 +959,7 @@ impl KeyringProvider for MacOsKeychainProvider {
     }
 
     fn lookup(&self, attributes: &[&str]) -> Option<String> {
-        let readiness = self.probe_readiness();
-        if !readiness.is_ready() {
-            if let Some(status) = readiness.os_status {
-                self.record_operation_error("lookup", status);
-            }
+        if !self.ensure_ready("lookup") {
             return None;
         }
         let (service, Some(account)) = map_keychain_attributes(attributes)? else {
@@ -978,11 +985,7 @@ impl KeyringProvider for MacOsKeychainProvider {
     }
 
     fn clear(&self, attributes: &[&str]) -> bool {
-        let readiness = self.probe_readiness();
-        if !readiness.is_ready() {
-            if let Some(status) = readiness.os_status {
-                self.record_operation_error("clear", status);
-            }
+        if !self.ensure_ready("clear") {
             return false;
         }
         let Some((service, account)) = map_keychain_attributes(attributes) else {
@@ -1011,12 +1014,11 @@ impl KeyringProvider for MacOsKeychainProvider {
                 "Keyring cleanup timed out",
             ));
         }
-        let readiness = self.probe_readiness();
-        if !readiness.is_ready() {
-            if let Some(status) = readiness.os_status {
-                self.record_operation_error("erase_credential_slot", status);
-            }
-            return Err(io::Error::new(io::ErrorKind::NotFound, readiness.detail));
+        if !self.ensure_ready("erase_credential_slot") {
+            let detail = self
+                .last_error()
+                .unwrap_or_else(|| "macOS Keychain is not ready.".to_string());
+            return Err(io::Error::new(io::ErrorKind::NotFound, detail));
         }
         let service = slot_service_name(credential_id);
         self.backend.delete(&service, None).map_err(|code| {
@@ -1055,6 +1057,7 @@ mod tests {
         unlock_result: Result<(), i32>,
         unlock_calls: usize,
         write_calls: usize,
+        get_calls: usize,
         fail_add_once: Option<i32>,
         fail_update_once: Option<i32>,
         fail_get_once: Option<i32>,
@@ -1076,6 +1079,7 @@ mod tests {
                     unlock_result: Ok(()),
                     unlock_calls: 0,
                     write_calls: 0,
+                    get_calls: 0,
                     fail_add_once: None,
                     fail_update_once: None,
                     fail_get_once: None,
@@ -1100,6 +1104,10 @@ mod tests {
 
         fn write_calls(&self) -> usize {
             self.state.lock().unwrap().write_calls
+        }
+
+        fn get_calls(&self) -> usize {
+            self.state.lock().unwrap().get_calls
         }
 
         fn set_fail_add_once(&self, status: Option<i32>) {
@@ -1194,6 +1202,7 @@ mod tests {
 
         fn get(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, i32> {
             let mut st = self.state.lock().unwrap();
+            st.get_calls += 1;
             if st.probe != RawKeychainProbe::Unlocked {
                 return Err(ERR_SEC_INTERACTION_NOT_ALLOWED);
             }
@@ -1683,5 +1692,96 @@ mod tests {
         let last_erase_err = mgr.last_error().expect("expected recorded erase error");
         assert!(last_erase_err.contains("-25308"));
         backend.set_fail_delete(false);
+    }
+
+    #[test]
+    fn test_macos_keychain_passive_locked_bailouts_log_and_record_last_error_without_touching_backend(
+    ) {
+        let backend = Arc::new(InMemoryKeychainBackend::new());
+        backend.set_probe(RawKeychainProbe::Locked {
+            interaction_allowed: true,
+            has_graphic_access: true,
+        });
+        let provider = Arc::new(MacOsKeychainProvider::with_backend(backend.clone()));
+        let mgr = KeyringManager::with_provider(provider.clone());
+
+        let readiness = mgr.keychain_readiness();
+        assert_eq!(readiness.state, KeychainReadinessState::Locked);
+        assert_eq!(readiness.os_status, None);
+
+        let server = "https://locked-bailout.example";
+        let secret = "super_secret_token_never_logged";
+
+        // 1. store
+        let (stored, store_logs) =
+            crate::logging::capture_logs(|| mgr.store_token(server, KIND_ACCESS_TOKEN, secret));
+        assert!(!stored);
+        let store_err = mgr.last_error().expect("expected last_error on store");
+        assert!(store_err.contains("locked"), "got: {store_err}");
+        assert!(!store_err.contains(secret));
+        assert!(store_logs.iter().any(|(lvl, target, msg)| {
+            *lvl == crate::logging::LogLevel::Warn
+                && target == "omawarden:keyring"
+                && msg.contains("store")
+                && msg.contains("locked")
+                && !msg.contains(secret)
+        }));
+
+        // Clear last_error between checks to prove each operation updates it rather than leaving it stale.
+        provider.clear_last_error();
+
+        // 2. lookup
+        let (looked_up, lookup_logs) =
+            crate::logging::capture_logs(|| mgr.get_token(server, KIND_ACCESS_TOKEN));
+        assert_eq!(looked_up, None);
+        let lookup_err = mgr.last_error().expect("expected last_error on lookup");
+        assert!(lookup_err.contains("locked"), "got: {lookup_err}");
+        assert!(lookup_logs.iter().any(|(lvl, target, msg)| {
+            *lvl == crate::logging::LogLevel::Warn
+                && target == "omawarden:keyring"
+                && msg.contains("lookup")
+                && msg.contains("locked")
+        }));
+
+        provider.clear_last_error();
+
+        // 3. clear
+        let (cleared, clear_logs) =
+            crate::logging::capture_logs(|| mgr.clear_token(server, KIND_ACCESS_TOKEN));
+        assert!(!cleared);
+        let clear_err = mgr.last_error().expect("expected last_error on clear");
+        assert!(clear_err.contains("locked"), "got: {clear_err}");
+        assert!(clear_logs.iter().any(|(lvl, target, msg)| {
+            *lvl == crate::logging::LogLevel::Warn
+                && target == "omawarden:keyring"
+                && msg.contains("clear")
+                && msg.contains("locked")
+        }));
+
+        provider.clear_last_error();
+
+        // 4. erase_credential_slot
+        let (erase_res, erase_logs) = crate::logging::capture_logs(|| {
+            mgr.erase_credential_slot(None, Instant::now() + Duration::from_secs(5))
+        });
+        let erase_err = erase_res.unwrap_err();
+        assert_eq!(erase_err.kind(), io::ErrorKind::NotFound);
+        assert!(erase_err.to_string().contains("locked"));
+        let last_erase_err = mgr
+            .last_error()
+            .expect("expected last_error on erase_credential_slot");
+        assert!(last_erase_err.contains("locked"), "got: {last_erase_err}");
+        assert!(erase_logs.iter().any(|(lvl, target, msg)| {
+            *lvl == crate::logging::LogLevel::Warn
+                && target == "omawarden:keyring"
+                && msg.contains("erase_credential_slot")
+                && msg.contains("locked")
+        }));
+
+        // None of the four operations touched Security.framework add/update/get/delete calls.
+        assert_eq!(backend.write_calls(), 0);
+        assert_eq!(backend.get_calls(), 0);
+        assert_eq!(backend.delete_calls(), 0);
+        assert_eq!(backend.unlock_calls(), 0);
     }
 }

@@ -76,11 +76,45 @@ pub fn get_active_log_level() -> LogLevel {
     LogLevel::from_str_loose(&cfg.log_level)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LOG_SINK: std::cell::RefCell<Option<Vec<(LogLevel, String, String)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn capture_logs<F, R>(f: F) -> (R, Vec<(LogLevel, String, String)>)
+where
+    F: FnOnce() -> R,
+{
+    TEST_LOG_SINK.with(|sink| {
+        *sink.borrow_mut() = Some(Vec::new());
+    });
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            TEST_LOG_SINK.with(|sink| {
+                *sink.borrow_mut() = None;
+            });
+        }
+    }
+    let _guard = ResetGuard;
+    let result = f();
+    let captured = TEST_LOG_SINK.with(|sink| sink.borrow_mut().take().unwrap_or_default());
+    (result, captured)
+}
+
 pub fn emit_log(level: LogLevel, target: &str, msg: &str) {
+    let sanitized = sanitize_log_message(msg);
+    #[cfg(test)]
+    TEST_LOG_SINK.with(|sink| {
+        if let Some(entries) = sink.borrow_mut().as_mut() {
+            entries.push((level, target.to_string(), sanitized.clone()));
+        }
+    });
     let current_level = get_active_log_level();
     if level <= current_level {
         let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let sanitized = sanitize_log_message(msg);
         eprintln!("[{}] [{}] [{}] {}", ts, level.as_str(), target, sanitized);
     }
 }
