@@ -140,7 +140,9 @@ mod native {
                     let desc = err_ref.localizedDescription().to_string();
                     map_la_error(code, Some(&desc))
                 } else {
-                    SystemAuthOutcome::Denied
+                    SystemAuthOutcome::Unavailable(
+                        "macOS LocalAuthentication failed without an error.".to_string(),
+                    )
                 };
                 let _ = tx.send(outcome);
             });

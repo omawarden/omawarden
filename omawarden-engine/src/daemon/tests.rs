@@ -1591,6 +1591,18 @@ fn test_clock_delta_and_suspend_drift_hard_locks_retained_key() {
         !daemon_state.vault_mgr.quick_unlock_available(),
         "suspend drift must wipe retained key via Hard Lock"
     );
+
+    // Screen lock with Quick Unlock disabled: Hard Lock must not retain a key.
+    daemon_state.set_quick_unlock_enabled(false);
+    *daemon_state.vault_mgr.user_key.write().unwrap() =
+        Some(crate::crypto::SymmetricCryptoKey::from_raw_bytes(&[7u8; 64]).unwrap());
+    *daemon_state.vault_mgr.is_unlocked.write().unwrap() = true;
+    assert!(daemon_state.check_screen_lock_with(|| LockSignal::Screen));
+    assert!(!daemon_state.vault_mgr.is_unlocked());
+    assert!(
+        !daemon_state.vault_mgr.quick_unlock_available(),
+        "screen lock with Quick Unlock disabled must Hard Lock without retaining a key"
+    );
 }
 
 #[test]

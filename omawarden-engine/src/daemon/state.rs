@@ -136,27 +136,13 @@ impl DaemonState {
     /// - Linux: `CLOCK_BOOTTIME - CLOCK_MONOTONIC`
     /// - macOS: `CLOCK_MONOTONIC_RAW - CLOCK_UPTIME_RAW` (uptime pauses during sleep)
     pub fn boot_delta_secs() -> Option<u64> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let mut boot = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            let mut mono = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            let ok = unsafe {
-                libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut boot) == 0
-                    && libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut mono) == 0
-            };
-            if !ok {
-                return None;
-            }
-            Some(Self::compute_clock_delta_secs(boot.tv_sec, mono.tv_sec))
-        }
-        #[cfg(target_os = "macos")]
-        {
+            #[cfg(target_os = "linux")]
+            let (continuous_clk, awake_clk) = (libc::CLOCK_BOOTTIME, libc::CLOCK_MONOTONIC);
+            #[cfg(target_os = "macos")]
+            let (continuous_clk, awake_clk) = (libc::CLOCK_MONOTONIC_RAW, libc::CLOCK_UPTIME_RAW);
+
             let mut continuous = libc::timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
@@ -166,8 +152,8 @@ impl DaemonState {
                 tv_nsec: 0,
             };
             let ok = unsafe {
-                libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut continuous) == 0
-                    && libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut awake) == 0
+                libc::clock_gettime(continuous_clk, &mut continuous) == 0
+                    && libc::clock_gettime(awake_clk, &mut awake) == 0
             };
             if !ok {
                 return None;
