@@ -43,6 +43,14 @@ pub(crate) fn run_doctor(json: bool, cfg: &Config) -> ExitCode {
             }
         );
 
+        println!(
+            "  Typing Provider:    {}",
+            match &status.typing_error {
+                None => format!("[OK] Available ({})", status.typing_provider),
+                Some(reason) => format!("[--] Unavailable, optional ({reason})"),
+            }
+        );
+
         println!("\nUpstream Capabilities:");
         println!("  Server URL:         {}", status.server_url);
         println!(

@@ -65,6 +65,7 @@ fn test_daemon_totp_action_with_item_query() {
         view_password: true,
         can_delete: true,
         can_restore: true,
+        reprompt: None,
         login: Some(serde_json::json!({
             "username": "user",
             "totp": "JBSWY3DPEHPK3PXP"
