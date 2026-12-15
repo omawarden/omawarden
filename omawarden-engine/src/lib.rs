@@ -42,6 +42,7 @@ pub mod ssh;
 pub mod ssh_agent;
 mod ssh_write;
 pub mod storage;
+pub mod system_auth;
 pub mod totp;
 pub mod vault;
 mod vault_cache;

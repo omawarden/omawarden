@@ -1,12 +1,15 @@
 use serde_json::Value;
 use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::storage::StorageManager;
+use crate::system_auth::{
+    resolve_default_provider, SystemAuthOutcome, SystemAuthProvider, DEFAULT_AUTH_REASON,
+    DEFAULT_AUTH_TIMEOUT,
+};
 use crate::vault::VaultManager;
 
 use super::client::is_omawarden_binary;
@@ -46,11 +49,11 @@ pub struct DaemonState {
     /// Failed polkit checks since the last successful quick unlock. Three in
     /// a row wipe the retained key (ADR-0025).
     pub quick_unlock_failures: Mutex<u32>,
-    /// Held for the duration of an interactive polkit prompt so concurrent
+    /// Held for the duration of an interactive system-auth prompt so concurrent
     /// requests don't stack dialogs.
     pub quick_unlock_busy: Mutex<()>,
-    /// Injectable for tests; defaults to `pkcheck` resolved from PATH.
-    pub polkit_binary: PathBuf,
+    /// Pluggable **System Auth Provider** (ADR 0025, ADR 0043).
+    pub system_auth: Arc<dyn SystemAuthProvider>,
     /// Cached `quick_unlock` setting, read once at startup and refreshed via
     /// the `set_quick_unlock` IPC that `config set --quick-unlock` sends.
     /// Reading the file per call put a disk read + parse on the ping path
@@ -58,11 +61,6 @@ pub struct DaemonState {
     /// check_auto_lock, and a transient read failure silently meant
     /// "disabled", turning a soft lock into a hard lock mid-session.
     pub quick_unlock_setting: Mutex<bool>,
-    /// Whether the packaged policy file for POLKIT_ACTION_ID exists in the
-    /// polkit action directories, resolved once at startup. Without the
-    /// policy, pkcheck exits 127 and quick unlock can only ever fail, so
-    /// readiness must not advertise it.
-    pub polkit_policy_registered: bool,
     /// Rule 9 / ADR-0025: when the current session's last master-password
     /// unlock happened. Survives soft locks so the 12h ceiling bounds the
     /// retained key too; cleared by every hard lock.
@@ -90,39 +88,11 @@ pub enum LockSignal {
 /// key is wiped and the master password is required again.
 pub const MAX_QUICK_UNLOCK_FAILURES: u32 = 3;
 
-/// Resolve pkcheck from trusted system locations only, requiring a
-/// root-owned regular file that group/other cannot write. A plain PATH
-/// lookup would let any same-UID process plant a fake `pkcheck` in
-/// ~/.local/bin that authorizes every quick unlock without a dialog
-/// (full-review security finding).
-fn resolve_pkcheck() -> Option<PathBuf> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    for candidate in ["/usr/bin/pkcheck", "/usr/sbin/pkcheck"] {
-        let path = Path::new(candidate);
-        let Ok(meta) = fs::metadata(path) else {
-            continue;
-        };
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        if meta.uid() != 0 {
-            continue;
-        }
-        if meta.permissions().mode() & 0o022 != 0 {
-            continue;
-        }
-        return Some(path.to_path_buf());
-    }
-    None
-}
-
 impl DaemonState {
     pub fn new(storage_mgr: StorageManager, auto_lock_minutes: u64) -> Self {
         let vault_mgr = Arc::new(VaultManager::new("", Some(storage_mgr), None));
-        let polkit_binary = resolve_pkcheck().unwrap_or_default();
+        let system_auth = resolve_default_provider();
         let quick_unlock_setting = crate::config::ConfigManager::default().load().quick_unlock;
-        let polkit_policy_registered =
-            crate::polkit::policy_registered(crate::polkit::POLKIT_ACTION_ID);
         Self {
             vault_mgr,
             last_activity: Mutex::new(Instant::now()),
@@ -132,9 +102,8 @@ impl DaemonState {
             ssh_agent: Arc::new(crate::ssh_agent::SshAgent::default()),
             quick_unlock_failures: Mutex::new(0),
             quick_unlock_busy: Mutex::new(()),
-            polkit_binary,
+            system_auth,
             quick_unlock_setting: Mutex::new(quick_unlock_setting),
-            polkit_policy_registered,
             session_anchor: Mutex::new(None),
             last_boot_delta_secs: Mutex::new(None),
             shutdown: ShutdownSignal::new(),
@@ -245,32 +214,25 @@ impl DaemonState {
         }
     }
 
-    /// Whether the feature can work at all right now: enabled in settings, a
-    /// polkit binary resolved at daemon startup, and the packaged policy
-    /// registered. Retention is gated on this too (see `soft_lock`): holding
-    /// the key for a prompt that can only fail would be pure exposure with no
-    /// way to spend it. (Resolution is cached at startup; installing polkit
-    /// or the policy later is picked up at the next daemon start.)
+    /// Whether the feature can work at all right now: enabled in settings and
+    /// backed by an available **System Auth Provider** (ADR 0025, ADR 0043).
+    /// Retention is gated on this too (see `soft_lock`): holding the key for a
+    /// prompt that can only fail would be pure exposure with no way to spend it.
     pub fn quick_unlock_usable(&self) -> bool {
-        self.quick_unlock_enabled()
-            && !self.polkit_binary.as_os_str().is_empty()
-            && self.polkit_policy_registered
+        self.quick_unlock_enabled() && self.system_auth.is_available()
     }
 
     /// Quick unlock availability as advertised over IPC: usable AND a key
-    /// currently retained by a soft lock. Including the binary and the policy
-    /// keeps the button honest on systems without polkit or with the policy
-    /// missing (older package, dev tarball predating this feature): it stays
-    /// hidden instead of erroring on click.
+    /// currently retained by a soft lock.
     pub fn quick_unlock_ready(&self) -> bool {
         self.quick_unlock_usable() && self.vault_mgr.quick_unlock_available()
     }
 
-    /// ADR-0025: re-unlock the vault behind a polkit system-authentication
+    /// ADR-0025 / ADR-0043: re-unlock the vault behind a **System Auth Provider**
     /// check instead of the master password. Fail-closed on every rejection;
     /// three consecutive denials wipe the retained key.
     pub fn perform_quick_unlock(&self) -> Result<usize, String> {
-        self.perform_quick_unlock_with_timeout(crate::polkit::DEFAULT_CHECK_TIMEOUT)
+        self.perform_quick_unlock_with_timeout(DEFAULT_AUTH_TIMEOUT)
     }
 
     /// Same check with a caller-chosen prompt timeout. The SSH agent path
@@ -288,20 +250,14 @@ impl DaemonState {
             // Already unlocked: never re-prompt or re-arm timers.
             return Err("Vault is already unlocked.".into());
         }
-        if self.polkit_binary.as_os_str().is_empty() {
-            return Err("System authentication is unavailable right now.".into());
-        }
-        // Same gate quick_unlock_ready() advertises: without the policy the
-        // pkcheck call can only fail (exit 127, action not registered), so
-        // the SSH path must not even attempt it.
-        if !self.polkit_policy_registered {
+        if !self.system_auth.is_available() {
             return Err("System authentication is unavailable right now.".into());
         }
         if !self.vault_mgr.quick_unlock_available() {
             return Err("Quick unlock is unavailable: the vault was hard-locked.".into());
         }
         // One interactive prompt at a time; concurrent callers fail fast and
-        // the overlay falls back to the master password field. A panic in an
+        // the frontend falls back to the master password field. A panic in an
         // earlier prompt poisons the mutex; recovering the guard (instead of
         // propagating the poison) keeps quick unlock usable — the state this
         // guard protected is re-checked right below.
@@ -318,13 +274,9 @@ impl DaemonState {
         }
 
         let context = self.vault_mgr.unlock_context();
-        match crate::polkit::check(
-            crate::polkit::POLKIT_ACTION_ID,
-            &self.polkit_binary,
-            timeout,
-        ) {
-            crate::polkit::PolkitOutcome::Authorized => {}
-            crate::polkit::PolkitOutcome::Denied => {
+        match self.system_auth.authenticate(DEFAULT_AUTH_REASON, timeout) {
+            SystemAuthOutcome::Authorized => {}
+            SystemAuthOutcome::Denied => {
                 let _restore = self
                     .vault_mgr
                     .restore_guard
@@ -355,8 +307,13 @@ impl DaemonState {
                 }
                 return Err("System authentication was denied.".into());
             }
-            crate::polkit::PolkitOutcome::Unavailable(reason) => {
-                crate::log_warn!("omawarden:daemon", "polkit unavailable: {}", reason);
+            SystemAuthOutcome::Unavailable(reason) => {
+                crate::log_warn!(
+                    "omawarden:daemon",
+                    "system auth ({}) unavailable: {}",
+                    self.system_auth.name(),
+                    reason
+                );
                 return Err("System authentication is unavailable right now.".into());
             }
         }

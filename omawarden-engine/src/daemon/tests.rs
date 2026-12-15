@@ -909,8 +909,7 @@ fn test_quick_unlock_re_arms_unlocked_at_but_not_session_anchor() {
 
     let pk = dir.path().join("mock-pkcheck");
     crate::write_test_executable(&pk, "#!/bin/sh\nexit 0\n");
-    daemon_state.polkit_binary = pk;
-    daemon_state.polkit_policy_registered = true;
+    daemon_state.system_auth = Arc::new(crate::system_auth::PolkitAuthProvider::new(pk, true));
     let state = Arc::new(daemon_state);
     // Mirror the set_quick_unlock IPC the CLI sends after a config write.
     state.set_quick_unlock_enabled(true);
@@ -1024,8 +1023,10 @@ fn test_soft_lock_hard_locks_when_quick_unlock_is_unusable() {
         DaemonState::new(StorageManager::new(dir.path().join("daemon_data.json")), 15);
     daemon_state.set_quick_unlock_enabled(true);
     // No resolvable pkcheck, no registered policy.
-    daemon_state.polkit_binary = std::path::PathBuf::new();
-    daemon_state.polkit_policy_registered = false;
+    daemon_state.system_auth = Arc::new(crate::system_auth::PolkitAuthProvider::new(
+        std::path::PathBuf::new(),
+        false,
+    ));
     let state = Arc::new(daemon_state);
     assert!(state.quick_unlock_enabled());
     assert!(!state.quick_unlock_usable());
@@ -1053,8 +1054,10 @@ fn test_sleep_signal_hard_locks_and_screen_signal_soft_locks() {
         DaemonState::new(StorageManager::new(dir.path().join("daemon_data.json")), 15);
     // Retention requires a usable feature, not just the setting: pin the
     // startup-resolved binary and policy so the host cannot decide this.
-    daemon_state.polkit_binary = dir.path().join("pkcheck");
-    daemon_state.polkit_policy_registered = true;
+    daemon_state.system_auth = Arc::new(crate::system_auth::PolkitAuthProvider::new(
+        dir.path().join("pkcheck"),
+        true,
+    ));
     let state = Arc::new(daemon_state);
     let key = crate::crypto::SymmetricCryptoKey::from_raw_bytes(&[7u8; 64]).unwrap();
 
@@ -1135,7 +1138,10 @@ fn test_set_quick_unlock_ipc_refreshes_cache_and_ping_reports_enabled() {
     env.set_var("XDG_RUNTIME_DIR", &runtime);
     env.set_var("OMAWARDEN_CONFIG_DIR", dir.path());
     let mut daemon_state = DaemonState::new(StorageManager::new(dir.path().join("data.json")), 15);
-    daemon_state.polkit_binary = std::path::PathBuf::new();
+    daemon_state.system_auth = Arc::new(crate::system_auth::PolkitAuthProvider::new(
+        std::path::PathBuf::new(),
+        false,
+    ));
     let state = Arc::new(daemon_state);
 
     let send_req = |req: Value| -> Value {
@@ -1208,8 +1214,10 @@ exit $(cat {})
             dir.path().join("pk_code").display()
         ),
     );
-    daemon_state.polkit_binary = pk.clone();
-    daemon_state.polkit_policy_registered = true;
+    daemon_state.system_auth = Arc::new(crate::system_auth::PolkitAuthProvider::new(
+        pk.clone(),
+        true,
+    ));
     let state = Arc::new(daemon_state);
     // Mirror the set_quick_unlock IPC the CLI sends after a config write.
     state.set_quick_unlock_enabled(true);
@@ -1370,8 +1378,7 @@ fn test_poisoned_busy_mutex_does_not_jam_quick_unlock() {
 
     let pk = dir.path().join("mock-pkcheck");
     crate::write_test_executable(&pk, "#!/bin/sh\nexit 0\n");
-    daemon_state.polkit_binary = pk;
-    daemon_state.polkit_policy_registered = true;
+    daemon_state.system_auth = Arc::new(crate::system_auth::PolkitAuthProvider::new(pk, true));
     // Mirror the set_quick_unlock IPC the CLI sends after a config write.
     daemon_state.set_quick_unlock_enabled(true);
 
@@ -1412,8 +1419,10 @@ fn test_ping_advertises_quick_unlock_only_when_ready() {
     // feature enabled and a key retained (readiness honesty — the button
     // must not advertise a prompt that can only fail). Forced empty so
     // the test does not depend on the host having pkcheck.
-    daemon_state.polkit_binary = std::path::PathBuf::new();
-    daemon_state.polkit_policy_registered = true;
+    daemon_state.system_auth = Arc::new(crate::system_auth::PolkitAuthProvider::new(
+        std::path::PathBuf::new(),
+        true,
+    ));
     let state = Arc::new(daemon_state);
     // Disabled by default and nothing retained.
     assert!(!state.quick_unlock_ready());
@@ -1447,10 +1456,10 @@ fn test_ping_advertises_quick_unlock_only_when_ready() {
         StorageManager::new(dir.path().join("daemon2_data.json")),
         15,
     );
-    daemon_state.polkit_binary = dir.path().join("pkcheck");
-    // Retention + enabled setting are not enough: an unregistered
-    // policy (missing package file) must keep readiness false.
-    daemon_state.polkit_policy_registered = false;
+    daemon_state.system_auth = Arc::new(crate::system_auth::PolkitAuthProvider::new(
+        dir.path().join("pkcheck"),
+        false,
+    ));
     let state = Arc::new(daemon_state);
     assert!(state.quick_unlock_enabled());
     *state.vault_mgr.quick_unlock_key.write().unwrap() =
@@ -1465,12 +1474,78 @@ fn test_ping_advertises_quick_unlock_only_when_ready() {
         StorageManager::new(dir.path().join("daemon3_data.json")),
         15,
     );
-    daemon_state.polkit_binary = dir.path().join("pkcheck");
-    daemon_state.polkit_policy_registered = true;
+    daemon_state.system_auth = Arc::new(crate::system_auth::PolkitAuthProvider::new(
+        dir.path().join("pkcheck"),
+        true,
+    ));
     let state = Arc::new(daemon_state);
     *state.vault_mgr.quick_unlock_key.write().unwrap() =
         Some(crate::crypto::SymmetricCryptoKey::from_raw_bytes(&[9u8; 64]).unwrap());
     assert!(state.quick_unlock_ready());
+}
+
+#[test]
+fn test_mock_system_auth_provider_authorized_denied_and_unavailable_strikes() {
+    use crate::system_auth::{MockSystemAuthProvider, SystemAuthOutcome};
+
+    let mut env = crate::test_support::TestEnv::isolated();
+    let dir = tempdir().unwrap();
+    let runtime = tempdir().unwrap();
+    env.set_var("XDG_RUNTIME_DIR", runtime.path());
+    env.set_var("OMAWARDEN_CONFIG_DIR", dir.path());
+
+    let _vault = crate::vault::tests::seeded_vault(dir.path(), "master-pw");
+    let mock = Arc::new(MockSystemAuthProvider::new(
+        true,
+        [
+            // Unavailable outcomes must NEVER count toward the 3-strike wipe.
+            SystemAuthOutcome::Unavailable("non-interactive session".into()),
+            SystemAuthOutcome::Unavailable("system cancel".into()),
+            SystemAuthOutcome::Unavailable("timeout".into()),
+            SystemAuthOutcome::Unavailable("still unavailable".into()),
+            // A subsequent Authorized outcome must still unlock cleanly.
+            SystemAuthOutcome::Authorized,
+            // Three Denied outcomes in a row must trigger Hard Lock wipe.
+            SystemAuthOutcome::Denied,
+            SystemAuthOutcome::Denied,
+            SystemAuthOutcome::Denied,
+        ],
+    ));
+    let mut daemon_state = DaemonState::new(StorageManager::new(dir.path().join("data.json")), 15);
+    daemon_state.system_auth = mock.clone();
+    let state = Arc::new(daemon_state);
+    state.set_quick_unlock_enabled(true);
+
+    // Prime soft-lock retention.
+    *state.vault_mgr.user_key.write().unwrap() =
+        Some(crate::crypto::SymmetricCryptoKey::from_raw_bytes(&[7u8; 64]).unwrap());
+    assert!(state.vault_mgr.soft_lock());
+    assert!(state.quick_unlock_ready());
+
+    // 1. Four Unavailable results do not increment strikes or wipe the retained key.
+    for i in 1..=4 {
+        let err = state.perform_quick_unlock().unwrap_err();
+        assert!(err.contains("unavailable"), "attempt {i}: {err}");
+        assert_eq!(*state.quick_unlock_failures.lock().unwrap(), 0);
+        assert!(state.vault_mgr.quick_unlock_available());
+    }
+
+    // 2. Authorized unlocks cleanly.
+    assert!(state.perform_quick_unlock().is_ok());
+    assert!(state.vault_mgr.is_unlocked());
+
+    // 3. Soft lock again and verify 3 Denied outcomes wipe the retained key.
+    assert!(state.vault_mgr.soft_lock());
+    for i in 1..=3 {
+        let err = state.perform_quick_unlock().unwrap_err();
+        assert!(err.contains("denied"), "denial {i}: {err}");
+    }
+    assert!(
+        !state.vault_mgr.quick_unlock_available(),
+        "three denials must wipe the retained key"
+    );
+    assert_eq!(*state.quick_unlock_failures.lock().unwrap(), 0);
+    assert_eq!(mock.call_count(), 8);
 }
 
 #[test]
