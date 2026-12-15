@@ -117,17 +117,92 @@ pub fn logind_lock_signal() -> LockSignal {
     LockSignal::None
 }
 
+/// Queries macOS CoreGraphics session dictionary for `CGSSessionScreenIsLocked`.
+#[cfg(target_os = "macos")]
+pub fn is_macos_screen_locked() -> bool {
+    use std::ffi::{c_char, c_void};
+
+    type CFDictionaryRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFBooleanRef = *const c_void;
+    type CFTypeRef = *const c_void;
+    type CFTypeID = usize;
+    type CFStringEncoding = u32;
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: CFStringEncoding,
+        ) -> CFStringRef;
+        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> CFTypeRef;
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFBooleanGetTypeID() -> CFTypeID;
+        fn CFBooleanGetValue(boolean: CFBooleanRef) -> u8;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    unsafe {
+        let dict = CGSessionCopyCurrentDictionary();
+        if dict.is_null() {
+            return false;
+        }
+        let key_cstr = b"CGSSessionScreenIsLocked\0";
+        let key = CFStringCreateWithCString(
+            std::ptr::null(),
+            key_cstr.as_ptr() as *const c_char,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let locked = if !key.is_null() {
+            let val = CFDictionaryGetValue(dict, key);
+            let is_true = !val.is_null()
+                && CFGetTypeID(val) == CFBooleanGetTypeID()
+                && CFBooleanGetValue(val) != 0;
+            CFRelease(key);
+            is_true
+        } else {
+            false
+        };
+        CFRelease(dict);
+        locked
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_macos_screen_locked() -> bool {
+    false
+}
+
 /// Combine every desktop signal into the strongest applicable lock kind.
 pub fn system_lock_signal() -> LockSignal {
-    // Sleep dominates: it must hard-lock even if a screen lock is also up.
-    let logind = logind_lock_signal();
-    if logind == LockSignal::Sleep {
-        return LockSignal::Sleep;
+    #[cfg(target_os = "macos")]
+    {
+        if is_macos_screen_locked() {
+            return LockSignal::Screen;
+        }
+        LockSignal::None
     }
-    if is_omarchy_locked() || is_screen_locker_running() || logind == LockSignal::Screen {
-        return LockSignal::Screen;
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Sleep dominates: it must hard-lock even if a screen lock is also up.
+        let logind = logind_lock_signal();
+        if logind == LockSignal::Sleep {
+            return LockSignal::Sleep;
+        }
+        if is_omarchy_locked() || is_screen_locker_running() || logind == LockSignal::Screen {
+            return LockSignal::Screen;
+        }
+        LockSignal::None
     }
-    LockSignal::None
 }
 
 pub fn is_system_or_screen_locked() -> bool {

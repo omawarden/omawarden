@@ -231,7 +231,23 @@ pub fn disable_dumpable() -> Result<(), std::io::Error> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Denies debugger attachment to the resident daemon on macOS (`PT_DENY_ATTACH`).
+///
+/// Skipped in test builds so local debugging and test runners are not terminated.
+#[cfg(target_os = "macos")]
+pub fn disable_dumpable() -> Result<(), std::io::Error> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    let ret = unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn disable_dumpable() -> Result<(), std::io::Error> {
     Ok(())
 }
@@ -242,6 +258,7 @@ mod tests {
 
     #[test]
     fn test_locked_memory_allocation_and_alignment() {
+        assert!(disable_dumpable().is_ok());
         let key = LockedKey32::new_zeroed();
         let addr = key.ptr.as_ptr() as usize;
         let page = page_size();
