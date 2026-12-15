@@ -2869,6 +2869,7 @@ pub fn decrypt_sync_ciphers_with_context(
             view_password,
             can_delete,
             can_restore,
+            reprompt: Some(crate::vault::extract_cipher_reprompt(c)),
             login: if item_type == 1 { login_val } else { None },
             card: if item_type == 3 { card_val } else { None },
             identity: if item_type == 4 { identity_val } else { None },
@@ -3289,6 +3290,29 @@ mod tests {
         assert!(!items[2].view_password);
         assert!(!items[2].can_delete);
         assert!(items[2].can_restore);
+    }
+
+    #[test]
+    fn synced_items_report_the_reprompt_setting() {
+        let user_key = SymmetricCryptoKey::from_raw_bytes(&[11u8; 64]).unwrap();
+        let cipher = json!({
+            "id": "a", "type": 1, "name": encrypt_test_string("Login", &user_key),
+        });
+        for (reprompt, expected) in [
+            (None, 0),
+            (Some(Value::Null), 0),
+            (Some(json!(0)), 0),
+            (Some(json!(1)), 1),
+            // An unreadable value counts as protected.
+            (Some(json!("1")), 1),
+        ] {
+            let mut cipher = cipher.clone();
+            if let Some(reprompt) = reprompt {
+                cipher["reprompt"] = reprompt;
+            }
+            let items = decrypt_sync_ciphers_with_context(&[cipher], &[], &[], &user_key, None);
+            assert_eq!(items[0].reprompt, Some(expected));
+        }
     }
 
     #[test]

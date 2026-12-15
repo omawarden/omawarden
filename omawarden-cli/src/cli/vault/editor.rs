@@ -1011,6 +1011,7 @@ Bool Field: Active = maybe
             view_password: true,
             can_delete: true,
             can_restore: true,
+            reprompt: None,
             login: None,
             card: None,
             identity: None,
@@ -1061,6 +1062,7 @@ Bool Field: Active = maybe
             view_password: true,
             can_delete: true,
             can_restore: true,
+            reprompt: None,
             login: None,
             card: Some(json!({
                 "cardholderName": "Jane Doe",
@@ -1113,6 +1115,7 @@ Bool Field: Active = maybe
             view_password: true,
             can_delete: true,
             can_restore: true,
+            reprompt: None,
             login: None,
             card: None,
             identity: Some(json!({

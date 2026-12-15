@@ -3286,6 +3286,7 @@ mod tests {
             view_password: true,
             can_delete: true,
             can_restore: true,
+            reprompt: None,
             login: None,
             card: None,
             identity: None,

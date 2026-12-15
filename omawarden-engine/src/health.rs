@@ -31,6 +31,10 @@ pub struct HealthStatus {
     pub server_reachable: bool,
     pub keyring_available: bool,
     pub clipboard_available: bool,
+    /// Auto-Type is optional, so it never changes `ok` or `error`.
+    /// `None` means that an older engine wrote this status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typing: Option<crate::typing::TypingStatus>,
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream_capabilities: Option<UpstreamCapabilitiesReport>,
@@ -41,6 +45,7 @@ pub fn check_system_health(server_url: &str) -> HealthStatus {
     let commit = crate::GIT_HASH.to_string();
     let build_date = crate::BUILD_DATE.to_string();
     let server_clean = server_url.trim_end_matches('/');
+    let typing = Some(crate::typing::probe_provider());
 
     // 1. Check server reachability
     let client =
@@ -66,6 +71,7 @@ pub fn check_system_health(server_url: &str) -> HealthStatus {
                     server_reachable: false,
                     keyring_available: crate::keyring::KeyringManager::default().is_available(),
                     clipboard_available: crate::clipboard::ClipboardGuard::default().is_available(),
+                    typing,
                     error: Some(format!("Client mTLS certificate error: {}", e)),
                     upstream_capabilities: None,
                 };
@@ -269,6 +275,7 @@ pub fn check_system_health(server_url: &str) -> HealthStatus {
         server_reachable,
         keyring_available,
         clipboard_available,
+        typing,
         error: if let Some(err) = reachability_err {
             Some(err)
         } else if !keyring_available {
@@ -305,5 +312,21 @@ mod tests {
         env.set_var("OMA_KEYRING_PROVIDER", "nonexistent_provider");
         let unavailable_status = check_system_health("http://127.0.0.1:1");
         assert!(!unavailable_status.keyring_available);
+    }
+
+    #[test]
+    fn reports_the_typing_provider() {
+        let mut env = crate::test_support::TestEnv::isolated();
+
+        env.set_var("OMA_TYPING_PROVIDER", "mock");
+        let status = check_system_health("http://127.0.0.1:1");
+        assert_eq!(status.typing, Some(crate::typing::probe_provider()));
+        assert_eq!(status.typing.as_ref().unwrap().provider, "mock");
+
+        // A status without the field, as an older engine writes it.
+        let mut older = serde_json::to_value(&status).unwrap();
+        older.as_object_mut().unwrap().remove("typing").unwrap();
+        let older: HealthStatus = serde_json::from_value(older).unwrap();
+        assert_eq!(older.typing, None);
     }
 }

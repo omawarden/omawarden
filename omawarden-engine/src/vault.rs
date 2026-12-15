@@ -55,6 +55,10 @@ pub struct VaultItem {
     pub can_delete: bool,
     #[serde(default)]
     pub can_restore: bool,
+    /// Master Password reprompt setting, where 0 means none. `None` means
+    /// unknown, as in a reply from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reprompt: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1173,6 +1177,15 @@ pub(crate) fn extract_cipher_permissions(raw: &Value, is_org: bool) -> (bool, bo
         .or_else(|| raw.get("can_restore").and_then(Value::as_bool))
         .unwrap_or(default_val);
     (edit, view_password, can_delete, can_restore)
+}
+
+/// Reads the Master Password reprompt setting of a raw cipher. A missing value
+/// means none, and a value that is not a number counts as protected.
+pub(crate) fn extract_cipher_reprompt(raw: &Value) -> i64 {
+    match raw.get("reprompt") {
+        None | Some(Value::Null) => 0,
+        Some(value) => value.as_i64().unwrap_or(1),
+    }
 }
 
 pub fn is_fuzzy_match(pattern: &str, text: &str) -> bool {
@@ -3534,6 +3547,7 @@ impl VaultManager {
                 view_password,
                 can_delete,
                 can_restore,
+                reprompt: Some(extract_cipher_reprompt(raw)),
                 login: if item_type == 1 {
                     raw.get("login").cloned().map(|mut login| {
                         if hide_passwords {

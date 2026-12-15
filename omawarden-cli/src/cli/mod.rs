@@ -15,6 +15,7 @@ mod server;
 mod ssh_agent;
 mod ssh_key;
 mod totp;
+mod type_login;
 mod vault;
 
 use clap::{Parser, Subcommand};
@@ -153,6 +154,23 @@ enum Commands {
         stdin: bool,
         #[arg(long, help = "Copy generated code directly to clipboard")]
         copy: bool,
+    },
+    #[command(about = "Auto-Type a Login into the focused window (Wayland, requires wtype)")]
+    Type {
+        #[arg(help = "Exact vault item ID of a Login")]
+        id: String,
+        // The engine checks the range, so that --json also covers that error.
+        #[arg(
+            long,
+            default_value_t = 150,
+            allow_negative_numbers = true,
+            help = "Wait before the first key, in milliseconds (0 to 10000)"
+        )]
+        delay_ms: i64,
+        #[arg(long, help = "Output the result as JSON")]
+        json: bool,
+        #[arg(long, hide = true)]
+        expected_lock_generation: Option<u64>,
     },
     #[command(about = "Manage vault item attachments")]
     Attachment {
@@ -327,6 +345,20 @@ pub(crate) fn run() -> ExitCode {
             &cfg,
         ),
         Commands::Totp { query, stdin, copy } => totp::run(query, stdin, copy, &cfg),
+        Commands::Type {
+            id,
+            delay_ms,
+            json,
+            expected_lock_generation,
+        } => type_login::run(
+            &omawarden_engine::auto_type::AutoTypeRequest {
+                id: &id,
+                delay_ms,
+                expected_lock_generation,
+            },
+            json,
+            &cfg,
+        ),
         Commands::Attachment { action } => attachment::run(action),
         Commands::SshKey { action } => ssh_key::run(action, &cfg),
         Commands::Generate {
