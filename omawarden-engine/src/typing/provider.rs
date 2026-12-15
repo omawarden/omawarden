@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -94,6 +95,28 @@ pub fn resolve_provider() -> Arc<dyn TypingProvider> {
     }
 }
 
+/// Whether Auto-Type works on this system, for frontends and diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypingStatus {
+    pub provider: String,
+    pub available: bool,
+    /// Why typing is unavailable, and how to fix it when possible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Reports on the provider that [`resolve_provider`] selects, so that
+/// frontends can hide or disable Auto-Type where it can't work.
+pub fn probe_provider() -> TypingStatus {
+    let provider = resolve_provider();
+    let reason = provider.unavailable_reason();
+    TypingStatus {
+        provider: provider.name().to_string(),
+        available: reason.is_none(),
+        reason,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +142,25 @@ mod tests {
             env.set_var("OMA_TYPING_PROVIDER", name);
             assert_eq!(resolve_provider().name(), expected);
         }
+    }
+
+    #[test]
+    fn the_probe_explains_an_unavailable_provider() {
+        let mut env = TestEnv::isolated();
+        env.set_var("OMA_TYPING_PROVIDER", "mock");
+        assert_eq!(
+            probe_provider(),
+            TypingStatus {
+                provider: "mock".into(),
+                available: true,
+                reason: None,
+            }
+        );
+
+        env.set_var("OMA_TYPING_PROVIDER", "xdotool");
+        let status = probe_provider();
+        assert_eq!(status.provider, "unavailable");
+        assert!(!status.available);
+        assert!(status.reason.unwrap().contains("xdotool"));
     }
 }
