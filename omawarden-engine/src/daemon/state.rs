@@ -127,8 +127,14 @@ impl DaemonState {
         self.in_process.store(in_process, Ordering::SeqCst);
     }
 
-    /// CLOCK_BOOTTIME minus CLOCK_MONOTONIC in whole seconds. The two clocks
-    /// run together while awake; suspend time accrues only to BOOTTIME.
+    /// Pure delta helper between a sleep-advancing clock and an awake-only clock.
+    pub(crate) fn compute_clock_delta_secs(continuous_secs: i64, awake_secs: i64) -> u64 {
+        continuous_secs.saturating_sub(awake_secs).unsigned_abs()
+    }
+
+    /// Elapsed suspend time in whole seconds:
+    /// - Linux: `CLOCK_BOOTTIME - CLOCK_MONOTONIC`
+    /// - macOS: `CLOCK_MONOTONIC_RAW - CLOCK_UPTIME_RAW` (uptime pauses during sleep)
     pub fn boot_delta_secs() -> Option<u64> {
         #[cfg(target_os = "linux")]
         {
@@ -147,10 +153,31 @@ impl DaemonState {
             if !ok {
                 return None;
             }
-            let delta = boot.tv_sec - mono.tv_sec;
-            Some(delta.unsigned_abs())
+            Some(Self::compute_clock_delta_secs(boot.tv_sec, mono.tv_sec))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let mut continuous = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let mut awake = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let ok = unsafe {
+                libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut continuous) == 0
+                    && libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut awake) == 0
+            };
+            if !ok {
+                return None;
+            }
+            Some(Self::compute_clock_delta_secs(
+                continuous.tv_sec,
+                awake.tv_sec,
+            ))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         None
     }
 

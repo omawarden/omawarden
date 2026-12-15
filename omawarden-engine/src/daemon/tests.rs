@@ -1549,6 +1549,45 @@ fn test_mock_system_auth_provider_authorized_denied_and_unavailable_strikes() {
 }
 
 #[test]
+fn test_clock_delta_and_suspend_drift_hard_locks_retained_key() {
+    use crate::system_auth::{MockSystemAuthProvider, SystemAuthOutcome};
+
+    assert_eq!(DaemonState::compute_clock_delta_secs(100, 100), 0);
+    assert_eq!(DaemonState::compute_clock_delta_secs(420, 100), 320);
+    assert_eq!(DaemonState::compute_clock_delta_secs(100, 105), 5);
+
+    let _env = crate::test_support::TestEnv::isolated();
+    let dir = tempdir().unwrap();
+    let mut daemon_state =
+        DaemonState::new(StorageManager::new(dir.path().join("daemon_data.json")), 15);
+    daemon_state.system_auth = Arc::new(MockSystemAuthProvider::always(
+        true,
+        SystemAuthOutcome::Authorized,
+    ));
+    daemon_state.set_quick_unlock_enabled(true);
+
+    // Unlock and soft-lock via screen lock seam: retained key survives.
+    *daemon_state.vault_mgr.user_key.write().unwrap() =
+        Some(crate::crypto::SymmetricCryptoKey::from_raw_bytes(&[7u8; 64]).unwrap());
+    *daemon_state.vault_mgr.is_unlocked.write().unwrap() = true;
+    assert!(daemon_state.check_screen_lock_with(|| LockSignal::Screen));
+    assert!(!daemon_state.vault_mgr.is_unlocked());
+    assert!(daemon_state.vault_mgr.quick_unlock_available());
+
+    // Initial baseline + steady tick: retained key stays intact.
+    assert!(!daemon_state.check_suspend_drift_with(Some(10)));
+    assert!(!daemon_state.check_suspend_drift_with(Some(11)));
+    assert!(daemon_state.vault_mgr.quick_unlock_available());
+
+    // Suspend jump (>1s delta growth): Hard Lock wipes retained key.
+    assert!(daemon_state.check_suspend_drift_with(Some(35)));
+    assert!(
+        !daemon_state.vault_mgr.quick_unlock_available(),
+        "suspend drift must wipe retained key via Hard Lock"
+    );
+}
+
+#[test]
 fn test_screen_lock_detection_functions_safe() {
     let _env = crate::test_support::TestEnv::isolated();
     // Ensure detection functions execute safely without panicking
