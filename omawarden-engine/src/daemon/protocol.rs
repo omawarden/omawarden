@@ -173,6 +173,10 @@ pub const CAPABILITY_SHARED_LOCK_EPOCH: &str = "shared_lock_epoch";
 /// Capability identifier for personal Vault export and import (`vault_export`, `vault_import`) (ADR-0037).
 pub const CAPABILITY_VAULT_EXPORT_IMPORT: &str = "vault_export_import";
 
+/// Capability identifier for macOS **Quick Unlock** via daemon-side `LocalAuthentication`
+/// with macOS suspend/screen-lock lifecycle parity (ADR-0043).
+pub const CAPABILITY_MACOS_QUICK_UNLOCK: &str = "macos_quick_unlock";
+
 /// Authoritative list of fine-grained local Daemon Protocol capabilities advertised
 /// in `ping.capabilities` (ADR-0037).
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -185,6 +189,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_ATTACHMENT_UPLOAD,
     CAPABILITY_ATTACHMENT_DELETE,
     CAPABILITY_VAULT_EXPORT_IMPORT,
+    CAPABILITY_MACOS_QUICK_UNLOCK,
 ];
 
 /// Returns `true` when a `ping` response advertises the requested Daemon Capability.

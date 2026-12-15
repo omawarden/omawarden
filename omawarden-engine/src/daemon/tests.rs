@@ -172,6 +172,12 @@ fn test_vault_export_import_capability_and_schema_v3() {
 }
 
 #[test]
+fn test_macos_quick_unlock_capability_advertised() {
+    assert_eq!(CAPABILITY_MACOS_QUICK_UNLOCK, "macos_quick_unlock");
+    assert!(DAEMON_CAPABILITIES.contains(&CAPABILITY_MACOS_QUICK_UNLOCK));
+}
+
+#[test]
 fn test_handle_client_selective_activity_touch() {
     let _env = crate::test_support::TestEnv::isolated();
     let dir = tempdir().unwrap();

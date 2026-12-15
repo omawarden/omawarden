@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod macos;
+
 /// Default interactive authentication prompt timeout shared across platforms.
 pub const DEFAULT_AUTH_TIMEOUT: Duration = crate::polkit::DEFAULT_CHECK_TIMEOUT;
 
@@ -168,7 +170,11 @@ pub fn resolve_default_provider() -> Arc<dyn SystemAuthProvider> {
     {
         Arc::new(PolkitAuthProvider::detect())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(macos::MacOsLocalAuthProvider::new())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Arc::new(UnavailableSystemAuthProvider::new(
             "System authentication is not supported on this platform.",
