@@ -421,12 +421,28 @@ assert_kdf_rejected() {
   ' "${label}"
 }
 
+assert_mode_600() {
+  local file mode
+  for file in "$@"; do
+    mode="$(stat -c '%a' "${OUT_DIR}/${file}")"
+    [[ "${mode}" == "600" ]] || fail "${file} was written with mode ${mode}, expected 600"
+  done
+}
+
+assert_account_envelope() {
+  local path=$1
+  node -e '
+    const fs = require("node:fs");
+    const account = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    if (account.encrypted !== true || "passwordProtected" in account || "salt" in account) {
+      throw new Error("account-restricted JSON must be account-key encrypted without a salt");
+    }
+  ' "${path}"
+}
+
 import_roundtrip() {
-  local format=$1 file=$2 account=$3 label=${4:-"Phase B"}
-  shift 3
-  if [[ $# -gt 0 && "$1" != --* ]]; then
-    shift
-  fi
+  local format=$1 file=$2 account=$3 label=$4
+  shift 4
   step "${label}: Omawarden imports bw's ${format}"
   oma auth logout >/dev/null 2>&1 || true
   printf '%s\n' "${ROUNDTRIP_PASSWORD}" | oma auth login-password --email "${account}" >/dev/null
@@ -470,10 +486,7 @@ if [[ "${KDF_MODE}" == "all" || "${KDF_MODE}" == "pbkdf2" ]]; then
   oma vault export --format account_encrypted_json \
     --output "${OUT_DIR}/oma-account.json" --force >/dev/null
 
-  for file in oma.json oma.csv oma-encrypted.json oma-account.json; do
-    mode="$(stat -c '%a' "${OUT_DIR}/${file}")"
-    [[ "${mode}" == "600" ]] || fail "${file} was written with mode ${mode}, expected 600"
-  done
+  assert_mode_600 oma.json oma.csv oma-encrypted.json oma-account.json
   node -e '
     const fs = require("node:fs");
     const plain = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
@@ -482,11 +495,8 @@ if [[ "${KDF_MODE}" == "all" || "${KDF_MODE}" == "pbkdf2" ]]; then
     if (encrypted.encrypted !== true || encrypted.passwordProtected !== true || encrypted.kdfType !== 0) {
       throw new Error("PBKDF2 encrypted JSON must be password protected with kdfType=0");
     }
-    const account = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
-    if (account.encrypted !== true || "passwordProtected" in account || "salt" in account) {
-      throw new Error("account-restricted JSON must be account-key encrypted without a salt");
-    }
-  ' "${OUT_DIR}/oma.json" "${OUT_DIR}/oma-encrypted.json" "${OUT_DIR}/oma-account.json"
+  ' "${OUT_DIR}/oma.json" "${OUT_DIR}/oma-encrypted.json"
+  assert_account_envelope "${OUT_DIR}/oma-account.json"
   echo "PBKDF2 export files are 0600 and carry the expected envelope"
 
   step "Phase A (PBKDF2): official client imports Omawarden's plaintext JSON"
@@ -558,16 +568,13 @@ if [[ "${KDF_MODE}" == "all" || "${KDF_MODE}" == "argon2" ]]; then
   oma vault export --format account_encrypted_json \
     --output "${OUT_DIR}/oma-argon2-account.json" --force >/dev/null
 
-  for file in oma-argon2-encrypted.json oma-argon2-account.json; do
-    mode="$(stat -c '%a' "${OUT_DIR}/${file}")"
-    [[ "${mode}" == "600" ]] || fail "${file} was written with mode ${mode}, expected 600"
-  done
+  assert_mode_600 oma-argon2-encrypted.json oma-argon2-account.json
   node -e '
     const fs = require("node:fs");
     const encrypted = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-    const expectedIter = Number(process.argv[3]);
-    const expectedMem = Number(process.argv[4]);
-    const expectedPar = Number(process.argv[5]);
+    const expectedIter = Number(process.argv[2]);
+    const expectedMem = Number(process.argv[3]);
+    const expectedPar = Number(process.argv[4]);
     if (
       encrypted.encrypted !== true ||
       encrypted.passwordProtected !== true ||
@@ -578,12 +585,9 @@ if [[ "${KDF_MODE}" == "all" || "${KDF_MODE}" == "argon2" ]]; then
     ) {
       throw new Error(`Argon2id encrypted JSON envelope mismatch: ${JSON.stringify(encrypted)}`);
     }
-    const account = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-    if (account.encrypted !== true || "passwordProtected" in account || "salt" in account) {
-      throw new Error("Argon2id account-restricted JSON must be account-key encrypted without a salt");
-    }
-  ' "${OUT_DIR}/oma-argon2-encrypted.json" "${OUT_DIR}/oma-argon2-account.json" \
+  ' "${OUT_DIR}/oma-argon2-encrypted.json" \
     "${ARGON2_ITERATIONS}" "${ARGON2_MEMORY_MB}" "${ARGON2_PARALLELISM}"
+  assert_account_envelope "${OUT_DIR}/oma-argon2-account.json"
   echo "Argon2id export files are 0600 and carry kdfType=1 (${ARGON2_ITERATIONS}/${ARGON2_MEMORY_MB}MiB/${ARGON2_PARALLELISM})"
 
   step "Phase C (Argon2id): official client imports Omawarden's Argon2id encrypted_json"

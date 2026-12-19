@@ -1697,117 +1697,40 @@ fn cli_import_rejects_out_of_bounds_argon2id_kdf_parameters_fail_closed() {
     let pw_file = env.temp.path().join("argon2-bounds.pw");
     fs::write(&pw_file, "argon2-bounds-pass\n").unwrap();
 
+    let base = json!({
+        "encrypted": true,
+        "passwordProtected": true,
+        "salt": "dGVzdC1zYWx0",
+        "kdfType": 1,
+        "kdfIterations": 3,
+        "kdfMemory": 64,
+        "kdfParallelism": 4,
+        "encKeyValidation_DO_NOT_EDIT": "2.aXY=|Y3Q=|bWFj",
+        "data": "2.aXY=|Y3Q=|bWFj"
+    });
+    let mutate = |field: &str, replacement: Option<Value>| {
+        let mut doc = base.clone();
+        let obj = doc.as_object_mut().unwrap();
+        match replacement {
+            Some(val) => {
+                obj.insert(field.to_string(), val);
+            }
+            None => {
+                obj.remove(field);
+            }
+        }
+        doc
+    };
+
     let cases: [(&str, Value); 8] = [
-        (
-            "iter-too-low",
-            json!({
-                "encrypted": true,
-                "passwordProtected": true,
-                "salt": "dGVzdC1zYWx0",
-                "kdfType": 1,
-                "kdfIterations": 1,
-                "kdfMemory": 64,
-                "kdfParallelism": 4,
-                "encKeyValidation_DO_NOT_EDIT": "2.aXY=|Y3Q=|bWFj",
-                "data": "2.aXY=|Y3Q=|bWFj"
-            }),
-        ),
-        (
-            "iter-too-high",
-            json!({
-                "encrypted": true,
-                "passwordProtected": true,
-                "salt": "dGVzdC1zYWx0",
-                "kdfType": 1,
-                "kdfIterations": 11,
-                "kdfMemory": 64,
-                "kdfParallelism": 4,
-                "encKeyValidation_DO_NOT_EDIT": "2.aXY=|Y3Q=|bWFj",
-                "data": "2.aXY=|Y3Q=|bWFj"
-            }),
-        ),
-        (
-            "mem-too-low",
-            json!({
-                "encrypted": true,
-                "passwordProtected": true,
-                "salt": "dGVzdC1zYWx0",
-                "kdfType": 1,
-                "kdfIterations": 3,
-                "kdfMemory": 15,
-                "kdfParallelism": 4,
-                "encKeyValidation_DO_NOT_EDIT": "2.aXY=|Y3Q=|bWFj",
-                "data": "2.aXY=|Y3Q=|bWFj"
-            }),
-        ),
-        (
-            "mem-too-high",
-            json!({
-                "encrypted": true,
-                "passwordProtected": true,
-                "salt": "dGVzdC1zYWx0",
-                "kdfType": 1,
-                "kdfIterations": 3,
-                "kdfMemory": 1025,
-                "kdfParallelism": 4,
-                "encKeyValidation_DO_NOT_EDIT": "2.aXY=|Y3Q=|bWFj",
-                "data": "2.aXY=|Y3Q=|bWFj"
-            }),
-        ),
-        (
-            "par-too-low",
-            json!({
-                "encrypted": true,
-                "passwordProtected": true,
-                "salt": "dGVzdC1zYWx0",
-                "kdfType": 1,
-                "kdfIterations": 3,
-                "kdfMemory": 64,
-                "kdfParallelism": 0,
-                "encKeyValidation_DO_NOT_EDIT": "2.aXY=|Y3Q=|bWFj",
-                "data": "2.aXY=|Y3Q=|bWFj"
-            }),
-        ),
-        (
-            "par-too-high",
-            json!({
-                "encrypted": true,
-                "passwordProtected": true,
-                "salt": "dGVzdC1zYWx0",
-                "kdfType": 1,
-                "kdfIterations": 3,
-                "kdfMemory": 64,
-                "kdfParallelism": 17,
-                "encKeyValidation_DO_NOT_EDIT": "2.aXY=|Y3Q=|bWFj",
-                "data": "2.aXY=|Y3Q=|bWFj"
-            }),
-        ),
-        (
-            "mem-missing",
-            json!({
-                "encrypted": true,
-                "passwordProtected": true,
-                "salt": "dGVzdC1zYWx0",
-                "kdfType": 1,
-                "kdfIterations": 3,
-                "kdfParallelism": 4,
-                "encKeyValidation_DO_NOT_EDIT": "2.aXY=|Y3Q=|bWFj",
-                "data": "2.aXY=|Y3Q=|bWFj"
-            }),
-        ),
-        (
-            "par-missing",
-            json!({
-                "encrypted": true,
-                "passwordProtected": true,
-                "salt": "dGVzdC1zYWx0",
-                "kdfType": 1,
-                "kdfIterations": 3,
-                "kdfMemory": 64,
-                "encKeyValidation_DO_NOT_EDIT": "2.aXY=|Y3Q=|bWFj",
-                "data": "2.aXY=|Y3Q=|bWFj"
-            }),
-        ),
+        ("iter-too-low", mutate("kdfIterations", Some(json!(1)))),
+        ("iter-too-high", mutate("kdfIterations", Some(json!(11)))),
+        ("mem-too-low", mutate("kdfMemory", Some(json!(15)))),
+        ("mem-too-high", mutate("kdfMemory", Some(json!(1025)))),
+        ("par-too-low", mutate("kdfParallelism", Some(json!(0)))),
+        ("par-too-high", mutate("kdfParallelism", Some(json!(17)))),
+        ("mem-missing", mutate("kdfMemory", None)),
+        ("par-missing", mutate("kdfParallelism", None)),
     ];
 
     for (label, doc) in cases {
