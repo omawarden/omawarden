@@ -9,6 +9,7 @@ use crate::crypto::{
     derive_export_key, parse_symmetric_key_from_decrypted_bytes, EncString, Engine,
     ExportKdfConfig, SymmetricCryptoKey, ARGON2_EXPORT_DEFAULT_ITERATIONS,
     ARGON2_EXPORT_DEFAULT_MEMORY_MB, ARGON2_EXPORT_DEFAULT_PARALLELISM, BASE64,
+    PBKDF2_EXPORT_DEFAULT_ITERATIONS,
 };
 use crate::storage::VaultStorage;
 
@@ -346,7 +347,9 @@ fn generate_uuid_v4() -> String {
     )
 }
 
-fn resolve_account_export_kdf(storage: &VaultStorage) -> ExportKdfConfig {
+fn resolve_account_export_kdf(
+    storage: &VaultStorage,
+) -> Result<(ExportKdfConfig, Option<String>), String> {
     match storage.kdf {
         Some(1) => {
             let candidate = ExportKdfConfig::Argon2id {
@@ -360,21 +363,31 @@ fn resolve_account_export_kdf(storage: &VaultStorage) -> ExportKdfConfig {
                     .kdf_parallelism
                     .unwrap_or(ARGON2_EXPORT_DEFAULT_PARALLELISM),
             };
-            if candidate.validate().is_ok() {
-                return candidate;
-            }
-            ExportKdfConfig::default_pbkdf2()
+            candidate.validate().map_err(|e| {
+                format!("Refusing encrypted export: invalid Argon2id account KDF parameters: {e}")
+            })?;
+            Ok((candidate, None))
         }
         Some(0) => {
-            if let Some(iterations) = storage.kdf_iterations {
-                let candidate = ExportKdfConfig::Pbkdf2Sha256 { iterations };
-                if candidate.validate().is_ok() {
-                    return candidate;
-                }
-            }
-            ExportKdfConfig::default_pbkdf2()
+            let candidate = ExportKdfConfig::Pbkdf2Sha256 {
+                iterations: storage
+                    .kdf_iterations
+                    .unwrap_or(PBKDF2_EXPORT_DEFAULT_ITERATIONS),
+            };
+            candidate.validate().map_err(|e| {
+                format!("Refusing encrypted export: invalid PBKDF2 account KDF parameters: {e}")
+            })?;
+            Ok((candidate, None))
         }
-        _ => ExportKdfConfig::default_pbkdf2(),
+        Some(other) => Err(format!(
+            "Unsupported account KDF type {other}; refusing to silently fall back for encrypted export."
+        )),
+        None => Ok((
+            ExportKdfConfig::default_pbkdf2(),
+            Some(format!(
+                "Account KDF metadata is unavailable in local vault cache; defaulted encrypted export KDF to PBKDF2-HMAC-SHA256 ({PBKDF2_EXPORT_DEFAULT_ITERATIONS} iterations)."
+            )),
+        )),
     }
 }
 
@@ -749,13 +762,13 @@ pub fn export_personal_vault_encrypted_json(
         return Err("Export password cannot be empty.".to_string());
     }
 
+    let (kdf_config, kdf_warning) = resolve_account_export_kdf(storage)?;
     let plaintext = export_personal_vault_plaintext_json(storage, user_key)?;
 
     let mut salt_bytes = [0u8; 16];
     rand_core::OsRng.fill_bytes(&mut salt_bytes);
     let salt = BASE64.encode(salt_bytes);
 
-    let kdf_config = resolve_account_export_kdf(storage);
     let derived_key = derive_export_key(export_password, &salt, &kdf_config)
         .map_err(|e| format!("Failed to derive export encryption key: {e}"))?;
 
@@ -792,13 +805,18 @@ pub fn export_personal_vault_encrypted_json(
         format!("Failed to serialize password-protected encrypted JSON export: {e}")
     })?;
 
+    let mut warnings = Vec::new();
+    if let Some(warning) = kdf_warning {
+        warnings.push(warning);
+    }
+
     Ok(VaultExportResult {
         format: VaultExportFormat::EncryptedJson,
         content: Zeroizing::new(json_text),
         item_count: plaintext.item_count,
         folder_count: plaintext.folder_count,
         skipped: Map::new(),
-        warnings: Vec::new(),
+        warnings,
     })
 }
 
@@ -1834,14 +1852,54 @@ mod tests {
         let ar_inner: Value = serde_json::from_str(&ar_data).unwrap();
         assert_eq!(ar_inner["items"][0]["name"], "Example");
 
-        // 3. Fallback KDF resolution when storage KDF fields are absent -> PBKDF2 600,000
+        // 3. Fallback KDF resolution when storage KDF fields are absent -> PBKDF2 600,000 + warning
         let empty_kdf_storage = VaultStorage::default();
+        let (fallback_kdf, fallback_warning) =
+            resolve_account_export_kdf(&empty_kdf_storage).unwrap();
         assert_eq!(
-            resolve_account_export_kdf(&empty_kdf_storage),
+            fallback_kdf,
             ExportKdfConfig::Pbkdf2Sha256 {
                 iterations: 600_000
             }
         );
+        assert!(fallback_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("PBKDF2-HMAC-SHA256")));
+
+        let warned_export = export_personal_vault_encrypted_json(
+            &empty_kdf_storage,
+            &user_key,
+            "strong-export-pass",
+        )
+        .unwrap();
+        assert_eq!(warned_export.warnings.len(), 1);
+        assert!(warned_export.warnings[0].contains("PBKDF2-HMAC-SHA256"));
+
+        // Unknown KDF type and invalid explicit KDF parameters must fail closed instead of falling back
+        let unknown_kdf_storage = VaultStorage {
+            kdf: Some(99),
+            ..VaultStorage::default()
+        };
+        let err_unknown = resolve_account_export_kdf(&unknown_kdf_storage).unwrap_err();
+        assert!(err_unknown.contains("Unsupported account KDF type 99"));
+
+        let invalid_pbkdf2_storage = VaultStorage {
+            kdf: Some(0),
+            kdf_iterations: Some(1),
+            ..VaultStorage::default()
+        };
+        let err_pbkdf2 = resolve_account_export_kdf(&invalid_pbkdf2_storage).unwrap_err();
+        assert!(err_pbkdf2.contains("invalid PBKDF2 account KDF parameters"));
+
+        let invalid_argon2_storage = VaultStorage {
+            kdf: Some(1),
+            kdf_iterations: Some(3),
+            kdf_memory: Some(9999),
+            kdf_parallelism: Some(4),
+            ..VaultStorage::default()
+        };
+        let err_argon2 = resolve_account_export_kdf(&invalid_argon2_storage).unwrap_err();
+        assert!(err_argon2.contains("invalid Argon2id account KDF parameters"));
 
         // 4. Password requirement / rejection checks
         assert!(export_personal_vault(

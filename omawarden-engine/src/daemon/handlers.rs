@@ -1,9 +1,34 @@
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Maximum allowed length (in bytes) of a single line-delimited JSON request
+/// received on the daemon Unix socket. Matches `MAX_SYNC_BODY_SIZE` (64 MiB),
+/// leaving headroom above `MAX_IMPORT_FILE_BYTES` (50 MiB) for JSON escaping
+/// while bounding allocation from a hostile or buggy local peer.
+pub(crate) const MAX_DAEMON_REQUEST_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug)]
+enum BoundedLine {
+    Ok(zeroize::Zeroizing<String>),
+    TooLarge,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: u64) -> std::io::Result<BoundedLine> {
+    let mut raw = zeroize::Zeroizing::new(Vec::new());
+    let n = reader
+        .take(max_bytes.saturating_add(1))
+        .read_until(b'\n', &mut raw)?;
+    if n as u64 > max_bytes {
+        return Ok(BoundedLine::TooLarge);
+    }
+    let text = String::from_utf8(std::mem::take(&mut *raw))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(BoundedLine::Ok(zeroize::Zeroizing::new(text)))
+}
 
 use crate::crypto::{Engine, BASE64};
 
@@ -57,8 +82,26 @@ pub fn handle_client_with_peer(
     }
 
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = zeroize::Zeroizing::new(String::new());
-    reader.read_line(&mut line)?;
+    let line = match read_bounded_line(&mut reader, MAX_DAEMON_REQUEST_BYTES)? {
+        BoundedLine::Ok(line) => line,
+        BoundedLine::TooLarge => {
+            crate::log_error!(
+                "omawarden:daemon",
+                "Client request rejected: payload exceeds {} bytes limit",
+                MAX_DAEMON_REQUEST_BYTES
+            );
+            let err = json!({
+                "ok": false,
+                "error": format!(
+                    "Request exceeds maximum allowed size of {} bytes.",
+                    MAX_DAEMON_REQUEST_BYTES
+                ),
+                "protocol_version": CURRENT_PROTOCOL_VERSION
+            });
+            let _ = writeln!(stream, "{}", err);
+            return Ok(());
+        }
+    };
 
     if line.trim().is_empty() {
         return Ok(());
@@ -1008,4 +1051,58 @@ pub fn handle_client_with_peer(
         content.zeroize();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_bounded_line_accepts_within_and_at_limit() {
+        let mut reader = BufReader::new(Cursor::new(b"{\"action\":\"ping\"}\n"));
+        match read_bounded_line(&mut reader, 64).unwrap() {
+            BoundedLine::Ok(line) => assert_eq!(line.as_str(), "{\"action\":\"ping\"}\n"),
+            BoundedLine::TooLarge => panic!("expected Ok"),
+        }
+
+        let exact = "a".repeat(16);
+        let mut exact_reader = BufReader::new(Cursor::new(exact.as_bytes()));
+        match read_bounded_line(&mut exact_reader, 16).unwrap() {
+            BoundedLine::Ok(line) => assert_eq!(line.as_str(), exact),
+            BoundedLine::TooLarge => panic!("expected Ok at exact limit"),
+        }
+    }
+
+    #[test]
+    fn read_bounded_line_rejects_oversized_and_utf8_split() {
+        let oversized = format!("{}\n", "x".repeat(32));
+        let mut reader = BufReader::new(Cursor::new(oversized.as_bytes()));
+        assert!(matches!(
+            read_bounded_line(&mut reader, 16).unwrap(),
+            BoundedLine::TooLarge
+        ));
+
+        // Multi-byte UTF-8 split across the cap boundary must still report TooLarge
+        // rather than InvalidData.
+        let multibyte = "é".repeat(20);
+        let mut mb_reader = BufReader::new(Cursor::new(multibyte.as_bytes()));
+        assert!(matches!(
+            read_bounded_line(&mut mb_reader, 15).unwrap(),
+            BoundedLine::TooLarge
+        ));
+    }
+
+    #[test]
+    fn read_bounded_line_preserves_remaining_stream_for_followup_reads() {
+        let payload = b"first-line\nsecond-line\n";
+        let mut reader = BufReader::new(Cursor::new(payload));
+        match read_bounded_line(&mut reader, 64).unwrap() {
+            BoundedLine::Ok(line) => assert_eq!(line.as_str(), "first-line\n"),
+            BoundedLine::TooLarge => panic!("expected Ok"),
+        }
+        let mut followup = String::new();
+        reader.read_line(&mut followup).unwrap();
+        assert_eq!(followup, "second-line\n");
+    }
 }

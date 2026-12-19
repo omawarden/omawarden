@@ -276,8 +276,20 @@ pub fn inspect_import_bytes(
         let d = match obj.get("encrypted").and_then(Value::as_bool) {
             Some(true) => {
                 let password_protected = match obj.get("passwordProtected") {
-                    None | Some(Value::Null) => false,
                     Some(Value::Bool(b)) => *b,
+                    None | Some(Value::Null) => {
+                        // Legacy password-protected exports may omit `passwordProtected`.
+                        // Distinguish them from V1/V2 account-restricted exports by requiring
+                        // password-KDF metadata alongside `data` (and no `items` array), so
+                        // V2 COSE exports (which have `data` without `salt`/`kdfType`) still
+                        // route to AccountEncryptedJson for explicit V2 rejection.
+                        let has_kdf_marker = obj.get("salt").is_some_and(|v| !v.is_null())
+                            || obj.get("kdfType").is_some_and(|v| !v.is_null())
+                            || obj.get("kdfIterations").is_some_and(|v| !v.is_null());
+                        let has_data = obj.get("data").is_some_and(|v| !v.is_null());
+                        let has_items = obj.get("items").is_some_and(|v| !v.is_null());
+                        has_kdf_marker && has_data && !has_items
+                    }
                     Some(_) => {
                         return Err(
                             "Invalid encrypted JSON import file: 'passwordProtected' must be a boolean."
@@ -707,12 +719,70 @@ fn opt_non_empty_str(
     }
 }
 
+enum JsonValueMode<'a> {
+    Plaintext,
+    AccountEncrypted { user_key: &'a SymmetricCryptoKey },
+}
+
+enum ItemStringReader {
+    Plaintext,
+    Encrypted(SymmetricCryptoKey),
+}
+
+impl Drop for ItemStringReader {
+    fn drop(&mut self) {
+        if let Self::Encrypted(key) = self {
+            key.zeroize();
+        }
+    }
+}
+
+impl ItemStringReader {
+    fn opt_str(
+        &self,
+        obj: &Map<String, Value>,
+        key: &str,
+        ctx: &str,
+    ) -> Result<Option<String>, String> {
+        match self {
+            Self::Plaintext => opt_non_empty_str(obj, key, ctx),
+            Self::Encrypted(cipher_key) => decrypt_opt_enc_str(obj, key, cipher_key, ctx),
+        }
+    }
+
+    fn history_password(
+        &self,
+        obj: &Map<String, Value>,
+        ctx: &str,
+    ) -> Result<Option<String>, String> {
+        match self {
+            Self::Plaintext => Ok(obj
+                .get("password")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)),
+            Self::Encrypted(cipher_key) => decrypt_opt_enc_str(obj, "password", cipher_key, ctx),
+        }
+    }
+}
+
 fn parse_plaintext_json(content: &str) -> Result<ParsedImportData, String> {
     let doc: Value = serde_json::from_str(content)
         .map_err(|e| format!("Invalid JSON syntax in import file: {e}"))?;
     let obj = doc.as_object().ok_or_else(|| {
         "Invalid JSON import file: top-level value must be a JSON object.".to_string()
     })?;
+    parse_json_export_document(obj, JsonValueMode::Plaintext)
+}
+
+fn parse_json_export_document(
+    obj: &Map<String, Value>,
+    mode: JsonValueMode<'_>,
+) -> Result<ParsedImportData, String> {
+    let format_label = match mode {
+        JsonValueMode::Plaintext => "JSON",
+        JsonValueMode::AccountEncrypted { .. } => "account_encrypted_json",
+    };
 
     let mut folders = Vec::new();
     let mut folder_id_to_idx: HashMap<String, usize> = HashMap::new();
@@ -720,19 +790,27 @@ fn parse_plaintext_json(content: &str) -> Result<ParsedImportData, String> {
     if let Some(folders_val) = obj.get("folders") {
         if !folders_val.is_null() {
             let arr = folders_val.as_array().ok_or_else(|| {
-                "Invalid JSON import file: 'folders' must be an array.".to_string()
+                format!("Invalid {format_label} import file: 'folders' must be an array.")
             })?;
             for (idx, f) in arr.iter().enumerate() {
                 let fobj = f
                     .as_object()
                     .ok_or_else(|| format!("Malformed folder #{idx}: expected a JSON object."))?;
-                let name = fobj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("Malformed folder #{idx}: missing or empty 'name'."))?;
-                let source_id = opt_non_empty_str(fobj, "id", &format!("folder #{idx}"))?;
+                let fctx = format!("folder #{idx}");
+                let name = match mode {
+                    JsonValueMode::Plaintext => fobj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| format!("Malformed {fctx}: missing or empty 'name'."))?,
+                    JsonValueMode::AccountEncrypted { user_key } => {
+                        decrypt_opt_enc_str(fobj, "name", user_key, &fctx)?
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| format!("Malformed {fctx}: missing or empty 'name'."))?
+                    }
+                };
+                let source_id = opt_non_empty_str(fobj, "id", &fctx)?;
                 let folder_idx = folders.len();
                 if let Some(ref sid) = source_id {
                     folder_id_to_idx.entry(sid.clone()).or_insert(folder_idx);
@@ -742,10 +820,9 @@ fn parse_plaintext_json(content: &str) -> Result<ParsedImportData, String> {
         }
     }
 
-    let items_arr = obj
-        .get("items")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "Invalid JSON import file: missing or invalid 'items' array.".to_string())?;
+    let items_arr = obj.get("items").and_then(Value::as_array).ok_or_else(|| {
+        format!("Invalid {format_label} import file: missing or invalid 'items' array.")
+    })?;
 
     let mut ciphers = Vec::new();
     let mut skipped_unsupported = Vec::new();
@@ -758,19 +835,40 @@ fn parse_plaintext_json(content: &str) -> Result<ParsedImportData, String> {
             ));
         };
 
-        let raw_name = iobj.get("name").and_then(Value::as_str);
-        let label = cipher_label(idx, raw_name);
+        let pre_label = match mode {
+            JsonValueMode::Plaintext => cipher_label(idx, iobj.get("name").and_then(Value::as_str)),
+            JsonValueMode::AccountEncrypted { .. } => cipher_label(idx, None),
+        };
 
         let cipher_type = iobj
             .get("type")
             .and_then(Value::as_i64)
-            .ok_or_else(|| format!("Malformed {label}: missing or non-integer 'type'."))?;
+            .ok_or_else(|| format!("Malformed {pre_label}: missing or non-integer 'type'."))?;
 
         // Unsupported newer Bitwarden cipher types (6: Bank Account, 7: Driver's License, 8: Passport)
         if matches!(cipher_type, 6..=8) {
+            let skipped_name = match mode {
+                JsonValueMode::Plaintext => iobj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<unnamed>")
+                    .to_string(),
+                JsonValueMode::AccountEncrypted { user_key } => {
+                    resolve_account_export_item_key(iobj, user_key, &pre_label)
+                        .ok()
+                        .and_then(|mut ck| {
+                            let decrypted = decrypt_opt_enc_str(iobj, "name", &ck, &pre_label)
+                                .ok()
+                                .flatten();
+                            ck.zeroize();
+                            decrypted
+                        })
+                        .unwrap_or_else(|| "<unnamed>".to_string())
+                }
+            };
             skipped_unsupported.push(SkippedUnsupportedCipher {
                 index: idx,
-                name: raw_name.unwrap_or("<unnamed>").to_string(),
+                name: skipped_name,
                 cipher_type,
             });
             continue;
@@ -778,16 +876,39 @@ fn parse_plaintext_json(content: &str) -> Result<ParsedImportData, String> {
 
         if !matches!(cipher_type, 1..=5) {
             return Err(format!(
-                "Malformed {label}: unsupported cipher type {cipher_type} (expected 1-5)."
+                "Malformed {pre_label}: unsupported cipher type {cipher_type} (expected 1-5)."
             ));
         }
 
-        let name = raw_name
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| format!("Malformed {label}: missing or empty 'name'."))?
-            .to_string();
+        let reader = match mode {
+            JsonValueMode::Plaintext => ItemStringReader::Plaintext,
+            JsonValueMode::AccountEncrypted { user_key } => {
+                let cipher_key = resolve_account_export_item_key(iobj, user_key, &pre_label)?;
+                ItemStringReader::Encrypted(cipher_key)
+            }
+        };
 
-        let notes = opt_non_empty_str(iobj, "notes", &label)?;
+        let (label, name) = match &reader {
+            ItemStringReader::Plaintext => {
+                let raw_name = iobj.get("name").and_then(Value::as_str);
+                let label = cipher_label(idx, raw_name);
+                let name = raw_name
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| format!("Malformed {label}: missing or empty 'name'."))?
+                    .to_string();
+                (label, name)
+            }
+            ItemStringReader::Encrypted(_) => {
+                let dec_name = reader.opt_str(iobj, "name", &pre_label)?;
+                let label = cipher_label(idx, dec_name.as_deref());
+                let name = dec_name
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| format!("Malformed {label}: missing or empty 'name'."))?;
+                (label, name)
+            }
+        };
+
+        let notes = reader.opt_str(iobj, "notes", &label)?;
         let favorite = match iobj.get("favorite") {
             None | Some(Value::Null) => false,
             Some(Value::Bool(b)) => *b,
@@ -831,8 +952,8 @@ fn parse_plaintext_json(content: &str) -> Result<ParsedImportData, String> {
                         })?),
                     };
                     fields.push(NormalizedField {
-                        name: opt_non_empty_str(fobj, "name", &label)?,
-                        value: opt_non_empty_str(fobj, "value", &label)?,
+                        name: reader.opt_str(fobj, "name", &label)?,
+                        value: reader.opt_str(fobj, "value", &label)?,
                         field_type: ftype,
                         linked_id,
                     });
@@ -851,11 +972,7 @@ fn parse_plaintext_json(content: &str) -> Result<ParsedImportData, String> {
                     let Some(hobj) = entry.as_object() else {
                         continue;
                     };
-                    let Some(pw) = hobj
-                        .get("password")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    else {
+                    let Some(pw) = reader.history_password(hobj, &label)? else {
                         continue;
                     };
                     let last_used_date = hobj
@@ -865,7 +982,7 @@ fn parse_plaintext_json(content: &str) -> Result<ParsedImportData, String> {
                         .map(str::to_string);
                     password_history.push(NormalizedPasswordHistoryEntry {
                         last_used_date,
-                        password: pw.to_string(),
+                        password: pw,
                     });
                     if password_history.len() >= MAX_PASSWORD_HISTORY_ENTRIES {
                         break;
@@ -911,7 +1028,7 @@ fn parse_plaintext_json(content: &str) -> Result<ParsedImportData, String> {
                                 })?),
                             };
                             uris.push(NormalizedLoginUri {
-                                uri: opt_non_empty_str(uobj, "uri", &label)?,
+                                uri: reader.opt_str(uobj, "uri", &label)?,
                                 uri_match,
                             });
                         }
@@ -931,22 +1048,22 @@ fn parse_plaintext_json(content: &str) -> Result<ParsedImportData, String> {
                                 )
                             })?;
                             fido2_credentials.push(NormalizedFido2Credential {
-                                credential_id: opt_non_empty_str(fobj, "credentialId", &label)?,
-                                key_type: opt_non_empty_str(fobj, "keyType", &label)?,
-                                key_algorithm: opt_non_empty_str(fobj, "keyAlgorithm", &label)?,
-                                key_curve: opt_non_empty_str(fobj, "keyCurve", &label)?,
-                                key_value: opt_non_empty_str(fobj, "keyValue", &label)?,
-                                rp_id: opt_non_empty_str(fobj, "rpId", &label)?,
-                                user_handle: opt_non_empty_str(fobj, "userHandle", &label)?,
-                                user_name: opt_non_empty_str(fobj, "userName", &label)?,
-                                counter: opt_non_empty_str(fobj, "counter", &label)?,
-                                rp_name: opt_non_empty_str(fobj, "rpName", &label)?,
-                                user_display_name: opt_non_empty_str(
+                                credential_id: reader.opt_str(fobj, "credentialId", &label)?,
+                                key_type: reader.opt_str(fobj, "keyType", &label)?,
+                                key_algorithm: reader.opt_str(fobj, "keyAlgorithm", &label)?,
+                                key_curve: reader.opt_str(fobj, "keyCurve", &label)?,
+                                key_value: reader.opt_str(fobj, "keyValue", &label)?,
+                                rp_id: reader.opt_str(fobj, "rpId", &label)?,
+                                user_handle: reader.opt_str(fobj, "userHandle", &label)?,
+                                user_name: reader.opt_str(fobj, "userName", &label)?,
+                                counter: reader.opt_str(fobj, "counter", &label)?,
+                                rp_name: reader.opt_str(fobj, "rpName", &label)?,
+                                user_display_name: reader.opt_str(
                                     fobj,
                                     "userDisplayName",
                                     &label,
                                 )?,
-                                discoverable: opt_non_empty_str(fobj, "discoverable", &label)?,
+                                discoverable: reader.opt_str(fobj, "discoverable", &label)?,
                                 creation_date: opt_non_empty_str(fobj, "creationDate", &label)?,
                             });
                         }
@@ -958,15 +1075,15 @@ fn parse_plaintext_json(content: &str) -> Result<ParsedImportData, String> {
                     Some(Value::Bool(b)) => Some(*b),
                     Some(_) => {
                         return Err(format!(
-                        "Malformed {label}: 'login.httpAuthenticationEnabled' must be a boolean."
-                    ))
+                            "Malformed {label}: 'login.httpAuthenticationEnabled' must be a boolean."
+                        ));
                     }
                 };
 
                 login = Some(NormalizedLogin {
-                    username: opt_non_empty_str(lobj, "username", &label)?,
-                    password: opt_non_empty_str(lobj, "password", &label)?,
-                    totp: opt_non_empty_str(lobj, "totp", &label)?,
+                    username: reader.opt_str(lobj, "username", &label)?,
+                    password: reader.opt_str(lobj, "password", &label)?,
+                    totp: reader.opt_str(lobj, "totp", &label)?,
                     password_revision_date: opt_non_empty_str(
                         lobj,
                         "passwordRevisionDate",
@@ -999,12 +1116,12 @@ fn parse_plaintext_json(content: &str) -> Result<ParsedImportData, String> {
                     format!("Malformed {label}: Card cipher (type 3) is missing 'card' object.")
                 })?;
                 card = Some(NormalizedCard {
-                    cardholder_name: opt_non_empty_str(cobj, "cardholderName", &label)?,
-                    brand: opt_non_empty_str(cobj, "brand", &label)?,
-                    number: opt_non_empty_str(cobj, "number", &label)?,
-                    exp_month: opt_non_empty_str(cobj, "expMonth", &label)?,
-                    exp_year: opt_non_empty_str(cobj, "expYear", &label)?,
-                    code: opt_non_empty_str(cobj, "code", &label)?,
+                    cardholder_name: reader.opt_str(cobj, "cardholderName", &label)?,
+                    brand: reader.opt_str(cobj, "brand", &label)?,
+                    number: reader.opt_str(cobj, "number", &label)?,
+                    exp_month: reader.opt_str(cobj, "expMonth", &label)?,
+                    exp_year: reader.opt_str(cobj, "expYear", &label)?,
+                    code: reader.opt_str(cobj, "code", &label)?,
                 });
             }
             4 => {
@@ -1017,24 +1134,24 @@ fn parse_plaintext_json(content: &str) -> Result<ParsedImportData, String> {
                         )
                     })?;
                 identity = Some(NormalizedIdentity {
-                    title: opt_non_empty_str(idobj, "title", &label)?,
-                    first_name: opt_non_empty_str(idobj, "firstName", &label)?,
-                    middle_name: opt_non_empty_str(idobj, "middleName", &label)?,
-                    last_name: opt_non_empty_str(idobj, "lastName", &label)?,
-                    address1: opt_non_empty_str(idobj, "address1", &label)?,
-                    address2: opt_non_empty_str(idobj, "address2", &label)?,
-                    address3: opt_non_empty_str(idobj, "address3", &label)?,
-                    city: opt_non_empty_str(idobj, "city", &label)?,
-                    state: opt_non_empty_str(idobj, "state", &label)?,
-                    postal_code: opt_non_empty_str(idobj, "postalCode", &label)?,
-                    country: opt_non_empty_str(idobj, "country", &label)?,
-                    company: opt_non_empty_str(idobj, "company", &label)?,
-                    email: opt_non_empty_str(idobj, "email", &label)?,
-                    phone: opt_non_empty_str(idobj, "phone", &label)?,
-                    ssn: opt_non_empty_str(idobj, "ssn", &label)?,
-                    username: opt_non_empty_str(idobj, "username", &label)?,
-                    passport_number: opt_non_empty_str(idobj, "passportNumber", &label)?,
-                    license_number: opt_non_empty_str(idobj, "licenseNumber", &label)?,
+                    title: reader.opt_str(idobj, "title", &label)?,
+                    first_name: reader.opt_str(idobj, "firstName", &label)?,
+                    middle_name: reader.opt_str(idobj, "middleName", &label)?,
+                    last_name: reader.opt_str(idobj, "lastName", &label)?,
+                    address1: reader.opt_str(idobj, "address1", &label)?,
+                    address2: reader.opt_str(idobj, "address2", &label)?,
+                    address3: reader.opt_str(idobj, "address3", &label)?,
+                    city: reader.opt_str(idobj, "city", &label)?,
+                    state: reader.opt_str(idobj, "state", &label)?,
+                    postal_code: reader.opt_str(idobj, "postalCode", &label)?,
+                    country: reader.opt_str(idobj, "country", &label)?,
+                    company: reader.opt_str(idobj, "company", &label)?,
+                    email: reader.opt_str(idobj, "email", &label)?,
+                    phone: reader.opt_str(idobj, "phone", &label)?,
+                    ssn: reader.opt_str(idobj, "ssn", &label)?,
+                    username: reader.opt_str(idobj, "username", &label)?,
+                    passport_number: reader.opt_str(idobj, "passportNumber", &label)?,
+                    license_number: reader.opt_str(idobj, "licenseNumber", &label)?,
                 });
             }
             5 => {
@@ -1046,18 +1163,19 @@ fn parse_plaintext_json(content: &str) -> Result<ParsedImportData, String> {
                             "Malformed {label}: SSH Key cipher (type 5) is missing 'sshKey' object."
                         )
                     })?;
-                let private_key = opt_non_empty_str(sobj, "privateKey", &label)?.ok_or_else(|| {
+                let private_key = reader.opt_str(sobj, "privateKey", &label)?.ok_or_else(|| {
                     format!(
                         "Malformed {label}: SSH Key cipher requires non-empty 'privateKey', 'publicKey', and 'keyFingerprint'."
                     )
                 })?;
-                let public_key = opt_non_empty_str(sobj, "publicKey", &label)?.ok_or_else(|| {
+                let public_key = reader.opt_str(sobj, "publicKey", &label)?.ok_or_else(|| {
                     format!(
                         "Malformed {label}: SSH Key cipher requires non-empty 'privateKey', 'publicKey', and 'keyFingerprint'."
                     )
                 })?;
-                let key_fingerprint = opt_non_empty_str(sobj, "keyFingerprint", &label)?
-                    .or(opt_non_empty_str(sobj, "fingerprint", &label)?)
+                let key_fingerprint = reader
+                    .opt_str(sobj, "keyFingerprint", &label)?
+                    .or(reader.opt_str(sobj, "fingerprint", &label)?)
                     .ok_or_else(|| {
                         format!(
                             "Malformed {label}: SSH Key cipher requires non-empty 'privateKey', 'publicKey', and 'keyFingerprint'."
@@ -1677,470 +1795,7 @@ fn parse_account_encrypted_json_v1(
         );
     }
 
-    let mut folders = Vec::new();
-    let mut folder_id_to_idx: HashMap<String, usize> = HashMap::new();
-
-    if let Some(folders_val) = obj.get("folders") {
-        if !folders_val.is_null() {
-            let arr = folders_val.as_array().ok_or_else(|| {
-                "Invalid account_encrypted_json import file: 'folders' must be an array."
-                    .to_string()
-            })?;
-            for (idx, f) in arr.iter().enumerate() {
-                let fobj = f
-                    .as_object()
-                    .ok_or_else(|| format!("Malformed folder #{idx}: expected a JSON object."))?;
-                let fctx = format!("folder #{idx}");
-                let name = decrypt_opt_enc_str(fobj, "name", user_key, &fctx)?
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("Malformed {fctx}: missing or empty 'name'."))?;
-                let source_id = opt_non_empty_str(fobj, "id", &fctx)?;
-                let folder_idx = folders.len();
-                if let Some(ref sid) = source_id {
-                    folder_id_to_idx.entry(sid.clone()).or_insert(folder_idx);
-                }
-                folders.push(NormalizedFolder { source_id, name });
-            }
-        }
-    }
-
-    let items_arr = obj.get("items").and_then(Value::as_array).ok_or_else(|| {
-        "Invalid account_encrypted_json import file: missing or invalid 'items' array.".to_string()
-    })?;
-
-    let mut ciphers = Vec::new();
-    let mut skipped_unsupported = Vec::new();
-
-    for (idx, item) in items_arr.iter().enumerate() {
-        let Some(iobj) = item.as_object() else {
-            return Err(format!(
-                "Malformed {}: expected a JSON object.",
-                cipher_label(idx, None)
-            ));
-        };
-
-        let raw_ctx = cipher_label(idx, None);
-        let cipher_type = iobj
-            .get("type")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| format!("Malformed {raw_ctx}: missing or non-integer 'type'."))?;
-
-        // Unsupported newer Bitwarden cipher types (6: Bank Account, 7: Driver's License, 8: Passport)
-        if matches!(cipher_type, 6..=8) {
-            let skipped_name = resolve_account_export_item_key(iobj, user_key, &raw_ctx)
-                .ok()
-                .and_then(|ck| {
-                    decrypt_opt_enc_str(iobj, "name", &ck, &raw_ctx)
-                        .ok()
-                        .flatten()
-                })
-                .unwrap_or_else(|| "<unnamed>".to_string());
-            skipped_unsupported.push(SkippedUnsupportedCipher {
-                index: idx,
-                name: skipped_name,
-                cipher_type,
-            });
-            continue;
-        }
-
-        if !matches!(cipher_type, 1..=5) {
-            return Err(format!(
-                "Malformed {raw_ctx}: unsupported cipher type {cipher_type} (expected 1-5)."
-            ));
-        }
-
-        let mut cipher_key = resolve_account_export_item_key(iobj, user_key, &raw_ctx)?;
-        let dec_name = decrypt_opt_enc_str(iobj, "name", &cipher_key, &raw_ctx)?;
-        let label = cipher_label(idx, dec_name.as_deref());
-        let name = dec_name
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| format!("Malformed {label}: missing or empty 'name'."))?;
-
-        let notes = decrypt_opt_enc_str(iobj, "notes", &cipher_key, &label)?;
-        let favorite = match iobj.get("favorite") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(format!("Malformed {label}: 'favorite' must be a boolean.")),
-        };
-        let reprompt = match iobj.get("reprompt") {
-            None | Some(Value::Null) => 0,
-            Some(v) => v
-                .as_i64()
-                .ok_or_else(|| format!("Malformed {label}: 'reprompt' must be an integer."))?,
-        };
-        let archived_date = opt_non_empty_str(iobj, "archivedDate", &label)?;
-        let raw_folder_id = opt_non_empty_str(iobj, "folderId", &label)?;
-        let imported_folder_idx = raw_folder_id
-            .as_ref()
-            .and_then(|fid| folder_id_to_idx.get(fid).copied());
-
-        // Custom fields
-        let mut fields = Vec::new();
-        if let Some(fields_val) = iobj.get("fields") {
-            if !fields_val.is_null() {
-                let farr = fields_val
-                    .as_array()
-                    .ok_or_else(|| format!("Malformed {label}: 'fields' must be an array."))?;
-                for (fidx, fv) in farr.iter().enumerate() {
-                    let fobj = fv.as_object().ok_or_else(|| {
-                        format!("Malformed {label}: field[{fidx}] must be a JSON object.")
-                    })?;
-                    let ftype = match fobj.get("type") {
-                        None | Some(Value::Null) => 0,
-                        Some(v) => v.as_i64().ok_or_else(|| {
-                            format!("Malformed {label}: field[{fidx}].type must be an integer.")
-                        })?,
-                    };
-                    let linked_id = match fobj.get("linkedId") {
-                        None | Some(Value::Null) => None,
-                        Some(v) => Some(v.as_i64().ok_or_else(|| {
-                            format!(
-                                "Malformed {label}: field[{fidx}].linkedId must be an integer or null."
-                            )
-                        })?),
-                    };
-                    fields.push(NormalizedField {
-                        name: decrypt_opt_enc_str(fobj, "name", &cipher_key, &label)?,
-                        value: decrypt_opt_enc_str(fobj, "value", &cipher_key, &label)?,
-                        field_type: ftype,
-                        linked_id,
-                    });
-                }
-            }
-        }
-
-        // Password history: filter out null/empty entries and cap at 5
-        let mut password_history = Vec::new();
-        if let Some(hist_val) = iobj.get("passwordHistory") {
-            if !hist_val.is_null() {
-                let harr = hist_val.as_array().ok_or_else(|| {
-                    format!("Malformed {label}: 'passwordHistory' must be an array.")
-                })?;
-                for entry in harr {
-                    let Some(hobj) = entry.as_object() else {
-                        continue;
-                    };
-                    let Some(pw) = decrypt_opt_enc_str(hobj, "password", &cipher_key, &label)?
-                    else {
-                        continue;
-                    };
-                    let last_used_date = hobj
-                        .get("lastUsedDate")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    password_history.push(NormalizedPasswordHistoryEntry {
-                        last_used_date,
-                        password: pw,
-                    });
-                    if password_history.len() >= MAX_PASSWORD_HISTORY_ENTRIES {
-                        break;
-                    }
-                }
-            }
-        }
-
-        let mut login = None;
-        let mut secure_note = None;
-        let mut card = None;
-        let mut identity = None;
-        let mut ssh_key = None;
-
-        match cipher_type {
-            1 => {
-                let lobj = iobj
-                    .get("login")
-                    .and_then(Value::as_object)
-                    .ok_or_else(|| {
-                        format!(
-                            "Malformed {label}: Login cipher (type 1) is missing 'login' object."
-                        )
-                    })?;
-                let mut uris = Vec::new();
-                if let Some(uris_val) = lobj.get("uris") {
-                    if !uris_val.is_null() {
-                        let uarr = uris_val.as_array().ok_or_else(|| {
-                            format!("Malformed {label}: 'login.uris' must be an array.")
-                        })?;
-                        for (uidx, uv) in uarr.iter().enumerate() {
-                            let uobj = uv.as_object().ok_or_else(|| {
-                                format!(
-                                    "Malformed {label}: login.uris[{uidx}] must be a JSON object."
-                                )
-                            })?;
-                            let uri_match = match uobj.get("match") {
-                                None | Some(Value::Null) => None,
-                                Some(v) => Some(v.as_i64().ok_or_else(|| {
-                                    format!(
-                                        "Malformed {label}: login.uris[{uidx}].match must be an integer or null."
-                                    )
-                                })?),
-                            };
-                            uris.push(NormalizedLoginUri {
-                                uri: decrypt_opt_enc_str(uobj, "uri", &cipher_key, &label)?,
-                                uri_match,
-                            });
-                        }
-                    }
-                }
-
-                let mut fido2_credentials = Vec::new();
-                if let Some(fido_val) = lobj.get("fido2Credentials") {
-                    if !fido_val.is_null() {
-                        let farr = fido_val.as_array().ok_or_else(|| {
-                            format!("Malformed {label}: 'login.fido2Credentials' must be an array.")
-                        })?;
-                        for (fidx, fv) in farr.iter().enumerate() {
-                            let fobj = fv.as_object().ok_or_else(|| {
-                                format!(
-                                    "Malformed {label}: login.fido2Credentials[{fidx}] must be a JSON object."
-                                )
-                            })?;
-                            fido2_credentials.push(NormalizedFido2Credential {
-                                credential_id: decrypt_opt_enc_str(
-                                    fobj,
-                                    "credentialId",
-                                    &cipher_key,
-                                    &label,
-                                )?,
-                                key_type: decrypt_opt_enc_str(
-                                    fobj,
-                                    "keyType",
-                                    &cipher_key,
-                                    &label,
-                                )?,
-                                key_algorithm: decrypt_opt_enc_str(
-                                    fobj,
-                                    "keyAlgorithm",
-                                    &cipher_key,
-                                    &label,
-                                )?,
-                                key_curve: decrypt_opt_enc_str(
-                                    fobj,
-                                    "keyCurve",
-                                    &cipher_key,
-                                    &label,
-                                )?,
-                                key_value: decrypt_opt_enc_str(
-                                    fobj,
-                                    "keyValue",
-                                    &cipher_key,
-                                    &label,
-                                )?,
-                                rp_id: decrypt_opt_enc_str(fobj, "rpId", &cipher_key, &label)?,
-                                user_handle: decrypt_opt_enc_str(
-                                    fobj,
-                                    "userHandle",
-                                    &cipher_key,
-                                    &label,
-                                )?,
-                                user_name: decrypt_opt_enc_str(
-                                    fobj,
-                                    "userName",
-                                    &cipher_key,
-                                    &label,
-                                )?,
-                                counter: decrypt_opt_enc_str(fobj, "counter", &cipher_key, &label)?,
-                                rp_name: decrypt_opt_enc_str(fobj, "rpName", &cipher_key, &label)?,
-                                user_display_name: decrypt_opt_enc_str(
-                                    fobj,
-                                    "userDisplayName",
-                                    &cipher_key,
-                                    &label,
-                                )?,
-                                discoverable: decrypt_opt_enc_str(
-                                    fobj,
-                                    "discoverable",
-                                    &cipher_key,
-                                    &label,
-                                )?,
-                                creation_date: opt_non_empty_str(fobj, "creationDate", &label)?,
-                            });
-                        }
-                    }
-                }
-
-                let http_authentication_enabled = match lobj.get("httpAuthenticationEnabled") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::Bool(b)) => Some(*b),
-                    Some(_) => {
-                        return Err(format!(
-                            "Malformed {label}: 'login.httpAuthenticationEnabled' must be a boolean."
-                        ));
-                    }
-                };
-
-                login = Some(NormalizedLogin {
-                    username: decrypt_opt_enc_str(lobj, "username", &cipher_key, &label)?,
-                    password: decrypt_opt_enc_str(lobj, "password", &cipher_key, &label)?,
-                    totp: decrypt_opt_enc_str(lobj, "totp", &cipher_key, &label)?,
-                    password_revision_date: opt_non_empty_str(
-                        lobj,
-                        "passwordRevisionDate",
-                        &label,
-                    )?,
-                    http_authentication_enabled,
-                    uris,
-                    fido2_credentials,
-                });
-            }
-            2 => {
-                let note_type = match iobj.get("secureNote") {
-                    None | Some(Value::Null) => 0,
-                    Some(Value::Object(sn)) => match sn.get("type") {
-                        None | Some(Value::Null) => 0,
-                        Some(v) => v.as_i64().ok_or_else(|| {
-                            format!("Malformed {label}: 'secureNote.type' must be an integer.")
-                        })?,
-                    },
-                    Some(_) => {
-                        return Err(format!(
-                            "Malformed {label}: 'secureNote' must be a JSON object."
-                        ))
-                    }
-                };
-                secure_note = Some(NormalizedSecureNote { note_type });
-            }
-            3 => {
-                let cobj = iobj.get("card").and_then(Value::as_object).ok_or_else(|| {
-                    format!("Malformed {label}: Card cipher (type 3) is missing 'card' object.")
-                })?;
-                card = Some(NormalizedCard {
-                    cardholder_name: decrypt_opt_enc_str(
-                        cobj,
-                        "cardholderName",
-                        &cipher_key,
-                        &label,
-                    )?,
-                    brand: decrypt_opt_enc_str(cobj, "brand", &cipher_key, &label)?,
-                    number: decrypt_opt_enc_str(cobj, "number", &cipher_key, &label)?,
-                    exp_month: decrypt_opt_enc_str(cobj, "expMonth", &cipher_key, &label)?,
-                    exp_year: decrypt_opt_enc_str(cobj, "expYear", &cipher_key, &label)?,
-                    code: decrypt_opt_enc_str(cobj, "code", &cipher_key, &label)?,
-                });
-            }
-            4 => {
-                let idobj = iobj
-                    .get("identity")
-                    .and_then(Value::as_object)
-                    .ok_or_else(|| {
-                        format!(
-                            "Malformed {label}: Identity cipher (type 4) is missing 'identity' object."
-                        )
-                    })?;
-                identity = Some(NormalizedIdentity {
-                    title: decrypt_opt_enc_str(idobj, "title", &cipher_key, &label)?,
-                    first_name: decrypt_opt_enc_str(idobj, "firstName", &cipher_key, &label)?,
-                    middle_name: decrypt_opt_enc_str(idobj, "middleName", &cipher_key, &label)?,
-                    last_name: decrypt_opt_enc_str(idobj, "lastName", &cipher_key, &label)?,
-                    address1: decrypt_opt_enc_str(idobj, "address1", &cipher_key, &label)?,
-                    address2: decrypt_opt_enc_str(idobj, "address2", &cipher_key, &label)?,
-                    address3: decrypt_opt_enc_str(idobj, "address3", &cipher_key, &label)?,
-                    city: decrypt_opt_enc_str(idobj, "city", &cipher_key, &label)?,
-                    state: decrypt_opt_enc_str(idobj, "state", &cipher_key, &label)?,
-                    postal_code: decrypt_opt_enc_str(idobj, "postalCode", &cipher_key, &label)?,
-                    country: decrypt_opt_enc_str(idobj, "country", &cipher_key, &label)?,
-                    company: decrypt_opt_enc_str(idobj, "company", &cipher_key, &label)?,
-                    email: decrypt_opt_enc_str(idobj, "email", &cipher_key, &label)?,
-                    phone: decrypt_opt_enc_str(idobj, "phone", &cipher_key, &label)?,
-                    ssn: decrypt_opt_enc_str(idobj, "ssn", &cipher_key, &label)?,
-                    username: decrypt_opt_enc_str(idobj, "username", &cipher_key, &label)?,
-                    passport_number: decrypt_opt_enc_str(
-                        idobj,
-                        "passportNumber",
-                        &cipher_key,
-                        &label,
-                    )?,
-                    license_number: decrypt_opt_enc_str(
-                        idobj,
-                        "licenseNumber",
-                        &cipher_key,
-                        &label,
-                    )?,
-                });
-            }
-            5 => {
-                let sobj = iobj
-                    .get("sshKey")
-                    .and_then(Value::as_object)
-                    .ok_or_else(|| {
-                        format!(
-                            "Malformed {label}: SSH Key cipher (type 5) is missing 'sshKey' object."
-                        )
-                    })?;
-                let private_key =
-                    decrypt_opt_enc_str(sobj, "privateKey", &cipher_key, &label)?.ok_or_else(
-                        || {
-                            format!(
-                                "Malformed {label}: SSH Key cipher requires non-empty 'privateKey', 'publicKey', and 'keyFingerprint'."
-                            )
-                        },
-                    )?;
-                let public_key =
-                    decrypt_opt_enc_str(sobj, "publicKey", &cipher_key, &label)?.ok_or_else(
-                        || {
-                            format!(
-                                "Malformed {label}: SSH Key cipher requires non-empty 'privateKey', 'publicKey', and 'keyFingerprint'."
-                            )
-                        },
-                    )?;
-                let key_fingerprint =
-                    decrypt_opt_enc_str(sobj, "keyFingerprint", &cipher_key, &label)?
-                        .or(decrypt_opt_enc_str(sobj, "fingerprint", &cipher_key, &label)?)
-                        .ok_or_else(|| {
-                            format!(
-                                "Malformed {label}: SSH Key cipher requires non-empty 'privateKey', 'publicKey', and 'keyFingerprint'."
-                            )
-                        })?;
-                ssh_key = Some(NormalizedSshKey {
-                    private_key,
-                    public_key,
-                    key_fingerprint,
-                });
-            }
-            _ => unreachable!("filtered above"),
-        }
-
-        cipher_key.zeroize();
-
-        ciphers.push(NormalizedCipher {
-            cipher_type,
-            name,
-            notes,
-            favorite,
-            reprompt,
-            archived_date,
-            imported_folder_idx,
-            raw_folder_id,
-            fields,
-            password_history,
-            login,
-            secure_note,
-            card,
-            identity,
-            ssh_key,
-        });
-    }
-
-    let mut warnings = Vec::new();
-    if !skipped_unsupported.is_empty() {
-        let names: Vec<String> = skipped_unsupported
-            .iter()
-            .map(|s| format!("'{}' (type {})", s.name, s.cipher_type))
-            .collect();
-        warnings.push(format!(
-            "Skipped {} unsupported cipher(s) (Types 6-8): {}.",
-            skipped_unsupported.len(),
-            names.join(", ")
-        ));
-    }
-
-    Ok(ParsedImportData {
-        folders,
-        ciphers,
-        skipped_unsupported,
-        warnings,
-    })
+    parse_json_export_document(obj, JsonValueMode::AccountEncrypted { user_key })
 }
 
 /// Validates, normalizes, reconciles Folders, checks Bitwarden Cloud batch limits, and
@@ -3470,5 +3125,70 @@ mod tests {
             decrypt_cipher_string(c1["card"]["number"].as_str(), &account_key).as_deref(),
             Some("4111111111111111")
         );
+    }
+
+    #[test]
+    fn detect_and_import_legacy_password_protected_export_without_password_protected_field() {
+        let account_key = test_user_key();
+        let export_password = "legacy-export-password";
+
+        let mut storage = empty_storage();
+        storage.kdf = Some(0);
+        storage.kdf_iterations = Some(100_000);
+        storage.ciphers.push(json!({
+            "id": "c1",
+            "type": 1,
+            "name": account_key.encrypt_string("Legacy Site").unwrap(),
+            "login": {
+                "username": account_key.encrypt_string("alice").unwrap(),
+                "password": account_key.encrypt_string("s3cr3t").unwrap(),
+            }
+        }));
+
+        let exported = crate::vault_export::export_personal_vault_encrypted_json(
+            &storage,
+            &account_key,
+            export_password,
+        )
+        .unwrap();
+
+        let mut doc: Value = serde_json::from_str(&exported.content).unwrap();
+        doc.as_object_mut().unwrap().remove("passwordProtected");
+        let legacy_json = serde_json::to_string(&doc).unwrap();
+
+        let detected =
+            inspect_import_bytes(legacy_json.as_bytes(), VaultImportFormat::Auto).unwrap();
+        assert_eq!(detected, DetectedImportFormat::EncryptedJson);
+
+        let plan = plan_personal_vault_import(
+            &empty_storage(),
+            &account_key,
+            legacy_json.as_bytes(),
+            VaultImportFormat::Auto,
+            None,
+            Some(export_password),
+        )
+        .unwrap();
+        assert_eq!(plan.detected_format, DetectedImportFormat::EncryptedJson);
+        assert_eq!(plan.cipher_count, 1);
+        assert_eq!(
+            decrypt_cipher_string(
+                plan.request_payload["ciphers"][0]["name"].as_str(),
+                &account_key
+            )
+            .as_deref(),
+            Some("Legacy Site")
+        );
+
+        // V2 COSE account-restricted export omitting `passwordProtected` (has `data`
+        // without password KDF metadata) must still be rejected as unsupported V2 COSE.
+        let v2_cose = json!({
+            "encrypted": true,
+            "encKeyValidation_DO_NOT_EDIT": "7.fake-cose-validation",
+            "data": "7.fake-cose-payload"
+        })
+        .to_string();
+        let err = inspect_import_bytes(v2_cose.as_bytes(), VaultImportFormat::Auto).unwrap_err();
+        assert!(err.contains("V2 Account-Restricted COSE"), "got: {err}");
     }
 }
