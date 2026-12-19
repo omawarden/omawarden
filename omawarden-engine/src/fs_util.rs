@@ -27,13 +27,16 @@ pub fn create_secure_dir_all<P: AsRef<Path>>(path: P, mode: u32) -> std::io::Res
 }
 
 /// Atomically writes bytes to a file by first writing to a temporary file in the same
-/// parent directory with strict permissions, flushing, and then renaming into place.
+/// parent directory with strict permissions, flushing and `fsync`ing the file, renaming it
+/// into place, and `fsync`ing the parent directory on Unix.
 /// This guarantees crash safety, prevents partial writes, and eliminates permission race conditions.
 pub fn atomic_write_file<P: AsRef<Path>>(
     path: P,
     content: &[u8],
     mode: u32,
 ) -> std::io::Result<()> {
+    use std::io::Write;
+
     let dest = path.as_ref();
     let parent = dest
         .parent()
@@ -55,7 +58,6 @@ pub fn atomic_write_file<P: AsRef<Path>>(
 
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::fs::PermissionsExt;
 
@@ -74,6 +76,7 @@ pub fn atomic_write_file<P: AsRef<Path>>(
                 perms.set_mode(mode);
                 fs::set_permissions(&temp_path, perms)?;
             }
+            file.sync_all()?;
             Ok(())
         })();
 
@@ -85,7 +88,18 @@ pub fn atomic_write_file<P: AsRef<Path>>(
 
     #[cfg(not(unix))]
     {
-        if let Err(e) = fs::write(&temp_path, content) {
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            file.write_all(content)?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_res {
             let _ = fs::remove_file(&temp_path);
             return Err(e);
         }
@@ -106,9 +120,32 @@ pub fn atomic_write_file<P: AsRef<Path>>(
                 fs::set_permissions(dest, perms)?;
             }
         }
+        sync_parent_dir_best_effort(parent)?;
     }
 
     Ok(())
+}
+
+#[cfg(unix)]
+fn is_ignorable_dir_sync_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EINVAL | libc::EBADF | libc::EROFS | libc::EOPNOTSUPP)
+    )
+}
+
+#[cfg(unix)]
+fn sync_parent_dir_best_effort(parent: &Path) -> std::io::Result<()> {
+    let dir = match fs::File::open(parent) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    match dir.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e) if is_ignorable_dir_sync_error(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Atomically writes a string slice to a file with strict permissions.
@@ -216,5 +253,35 @@ mod tests {
             let meta = fs::metadata(&target_file).unwrap();
             assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_sync_parent_dir_best_effort_and_error_filter() {
+        let tmp = tempdir().unwrap();
+        sync_parent_dir_best_effort(tmp.path()).unwrap();
+
+        for code in [libc::EINVAL, libc::EBADF, libc::EROFS, libc::EOPNOTSUPP] {
+            assert!(is_ignorable_dir_sync_error(
+                &std::io::Error::from_raw_os_error(code)
+            ));
+        }
+        assert!(!is_ignorable_dir_sync_error(
+            &std::io::Error::from_raw_os_error(libc::EIO)
+        ));
+    }
+
+    #[test]
+    fn test_atomic_write_file_leaves_no_temp_files() {
+        let tmp = tempdir().unwrap();
+        let target_file = tmp.path().join("export.json");
+
+        atomic_write_file(&target_file, b"{\"items\":[]}", 0o600).unwrap();
+
+        let entries: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["export.json".to_string()]);
     }
 }
