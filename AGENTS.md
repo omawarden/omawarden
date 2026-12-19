@@ -24,7 +24,9 @@ contract. Do not copy these documents here; edit them in home.
   changelog configuration is in `cliff.toml`.
 - `scripts/verify-bitwarden-interop.sh` is the interoperability gate for the
   Vault export/import formats. It round-trips every format through the official
-  `bw` CLI against a throwaway Vaultwarden; run it whenever `vault_export` or
-  `vault_import` changes (requires docker, node and a Bitwarden CLI).
+  `bw` CLI against a throwaway Vaultwarden across both PBKDF2-SHA256 and
+  Argon2id accounts (use `--argon2`, `--pbkdf2`, or `--kdf <all|pbkdf2|argon2>`);
+  run it whenever `vault_export` or `vault_import` changes (requires docker,
+  node >= 24.7 and a Bitwarden CLI).
 - Keep third-party Actions pinned to full commit SHAs; the pinning and runner
   contract tests live in `tests/`.

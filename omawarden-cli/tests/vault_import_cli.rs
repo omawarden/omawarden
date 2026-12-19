@@ -1690,3 +1690,82 @@ fn cli_import_into_existing_folder_moves_imported_ciphers_after_sync() {
     assert_eq!(st.move_requests[0]["folderId"], "existing-folder-work-0001");
     assert_eq!(st.move_requests[0]["ids"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn cli_import_rejects_out_of_bounds_argon2id_kdf_parameters_fail_closed() {
+    let env = TestImportEnv::new(true);
+    let pw_file = env.temp.path().join("argon2-bounds.pw");
+    fs::write(&pw_file, "argon2-bounds-pass\n").unwrap();
+
+    let base = json!({
+        "encrypted": true,
+        "passwordProtected": true,
+        "salt": "dGVzdC1zYWx0",
+        "kdfType": 1,
+        "kdfIterations": 3,
+        "kdfMemory": 64,
+        "kdfParallelism": 4,
+        "encKeyValidation_DO_NOT_EDIT": "2.aXY=|Y3Q=|bWFj",
+        "data": "2.aXY=|Y3Q=|bWFj"
+    });
+    let mutate = |field: &str, replacement: Option<Value>| {
+        let mut doc = base.clone();
+        let obj = doc.as_object_mut().unwrap();
+        match replacement {
+            Some(val) => {
+                obj.insert(field.to_string(), val);
+            }
+            None => {
+                obj.remove(field);
+            }
+        }
+        doc
+    };
+
+    let cases: [(&str, Value); 8] = [
+        ("iter-too-low", mutate("kdfIterations", Some(json!(1)))),
+        ("iter-too-high", mutate("kdfIterations", Some(json!(11)))),
+        ("mem-too-low", mutate("kdfMemory", Some(json!(15)))),
+        ("mem-too-high", mutate("kdfMemory", Some(json!(1025)))),
+        ("par-too-low", mutate("kdfParallelism", Some(json!(0)))),
+        ("par-too-high", mutate("kdfParallelism", Some(json!(17)))),
+        ("mem-missing", mutate("kdfMemory", None)),
+        ("par-missing", mutate("kdfParallelism", None)),
+    ];
+
+    for (label, doc) in cases {
+        let path = env.temp.path().join(format!("argon2-{label}.json"));
+        fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
+
+        let out = env.run_cli(&[
+            "vault",
+            "import",
+            path.to_str().unwrap(),
+            "--yes",
+            "--json",
+            "--password-file",
+            pw_file.to_str().unwrap(),
+        ]);
+        assert!(
+            !out.status.success(),
+            "expected out-of-bounds Argon2id case '{label}' to fail, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let res: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "expected JSON error envelope for '{label}', got parse error {e}: stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        assert_eq!(res["ok"], false, "case '{label}': {res}");
+        let err = res["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("Argon2id") || err.contains("kdf"),
+            "expected Argon2id/kdf error for '{label}', got: {err}"
+        );
+    }
+
+    let st = env.server.state.lock().unwrap();
+    assert_eq!(st.import_calls, 0);
+}
