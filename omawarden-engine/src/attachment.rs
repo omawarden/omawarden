@@ -5,7 +5,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::config::ConfigManager;
-use crate::crypto::{Engine, BASE64};
 use crate::keyring::KeyringManager;
 use crate::storage::{StorageManager, VaultStorage};
 
@@ -154,49 +153,139 @@ pub fn clean_previews(item_id: Option<&str>) -> io::Result<()> {
     clear_preview_attachments()
 }
 
+fn resolve_client_output_dir(output_dir: Option<&str>, preview: bool) -> Option<String> {
+    if preview {
+        return None;
+    }
+    let raw = output_dir?;
+    if raw.is_empty() {
+        return Some(String::new());
+    }
+    let expanded = if raw.starts_with('~') {
+        let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        raw.replacen('~', &home, 1)
+    } else {
+        raw.to_string()
+    };
+    let path = PathBuf::from(&expanded);
+    let absolute = if path.is_relative() {
+        env::current_dir()
+            .map(|cwd| cwd.join(&path))
+            .unwrap_or(path)
+    } else {
+        path
+    };
+    Some(absolute.to_string_lossy().to_string())
+}
+
 pub fn get_attachment(
     item_id: &str,
     attachment_id: &str,
     filename: &str,
     output_dir: Option<&str>,
     preview: bool,
-    session_token: Option<&str>,
+    _session_token: Option<&str>,
     expected_lock_generation: Option<&str>,
 ) -> AttachmentResponse {
     if item_id.is_empty() || attachment_id.is_empty() {
-        return AttachmentResponse {
-            ok: false,
-            error: Some("Item ID and Attachment ID are required.".to_string()),
-            path: None,
-            filename: None,
-            action: None,
-            is_image: None,
-            is_text: None,
-            text_content: None,
-            size: None,
-        };
+        return AttachmentResponse::failed("Item ID and Attachment ID are required.");
     }
 
     if !is_safe_path_component(item_id) || !is_safe_path_component(attachment_id) {
-        return AttachmentResponse {
-            ok: false,
-            error: Some("Item ID or Attachment ID contains invalid path characters.".to_string()),
-            path: None,
-            filename: None,
-            action: None,
-            is_image: None,
-            is_text: None,
-            text_content: None,
-            size: None,
-        };
+        return AttachmentResponse::failed(
+            "Item ID or Attachment ID contains invalid path characters.",
+        );
     }
 
-    let session = match crate::daemon::output_session() {
-        Ok(session) => session,
-        Err(error) => return AttachmentResponse::failed(error.to_string()),
+    let parsed_generation = match expected_lock_generation {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(gen) => Some(gen),
+            Err(_) => {
+                return AttachmentResponse::failed(
+                    "Vault session changed. Retry the attachment request.",
+                );
+            }
+        },
+        None => None,
+    };
+
+    if let Err(err) =
+        crate::daemon::ensure_daemon_capabilities(&[crate::daemon::CAPABILITY_ATTACHMENT_DOWNLOAD])
+    {
+        return AttachmentResponse::failed(err);
+    }
+
+    let resolved_output_dir = resolve_client_output_dir(output_dir, preview);
+    let mut req = serde_json::json!({
+        "action": "attachment_download",
+        "item_id": item_id,
+        "attachment_id": attachment_id,
+        "filename": filename,
+        "preview": preview,
+    });
+    if let Some(dir) = resolved_output_dir {
+        req["output_dir"] = serde_json::json!(dir);
+    }
+    if let Some(gen) = parsed_generation {
+        req["expected_lock_generation"] = serde_json::json!(gen);
+    }
+
+    let reply = match crate::daemon::DaemonClient::new()
+        .with_timeout(Some(std::time::Duration::from_secs(120)))
+        .send(&req)
+    {
+        Ok(reply) => reply,
+        Err(crate::daemon::DispatchError::NotSent) => {
+            return AttachmentResponse::failed(
+                "Could not send the attachment download request to the daemon.",
+            );
+        }
+        Err(crate::daemon::DispatchError::Unconfirmed) => {
+            return AttachmentResponse::failed(
+                "Attachment download timed out or lost connection to the daemon.",
+            );
+        }
+        Err(crate::daemon::DispatchError::IncompatibleProtocol { .. }) => {
+            return AttachmentResponse::failed(
+                "Daemon protocol version is incompatible with this client.",
+            );
+        }
+        Err(crate::daemon::DispatchError::LaunchFailed(msg)) => {
+            return AttachmentResponse::failed(format!("Could not start the daemon: {msg}"));
+        }
+    };
+
+    serde_json::from_value(reply).unwrap_or_else(|e| {
+        AttachmentResponse::failed(format!("Malformed attachment download response: {e}"))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn download_attachment_in_daemon(
+    vault_mgr: &crate::vault::VaultManager,
+    item_id: &str,
+    attachment_id: &str,
+    filename: &str,
+    output_dir: Option<&str>,
+    preview: bool,
+    session_token_override: Option<&str>,
+    expected_lock_generation: Option<u64>,
+) -> AttachmentResponse {
+    if item_id.is_empty() || attachment_id.is_empty() {
+        return AttachmentResponse::failed("Item ID and Attachment ID are required.");
+    }
+
+    if !is_safe_path_component(item_id) || !is_safe_path_component(attachment_id) {
+        return AttachmentResponse::failed(
+            "Item ID or Attachment ID contains invalid path characters.",
+        );
+    }
+
+    let Some(session) = vault_mgr.output_session() else {
+        return AttachmentResponse::failed("Vault is locked. Please unlock the vault first.");
     };
     let generation = session.lock_generation;
-    if expected_lock_generation.is_some_and(|expected| expected.parse() != Ok(generation)) {
+    if expected_lock_generation.is_some_and(|expected| expected != generation) {
         return AttachmentResponse::failed("Vault session changed. Retry the attachment request.");
     }
 
@@ -231,14 +320,14 @@ pub fn get_attachment(
             })
         });
 
-    let keyring_mgr = KeyringManager::default();
+    let keyring_mgr = &vault_mgr.keyring_mgr;
     let initial_server_url = if !storage.server_url.is_empty() {
         storage.server_url.trim_end_matches('/')
     } else {
         cfg.server_url.trim_end_matches('/')
     };
 
-    let initial_token = session_token
+    let initial_token = session_token_override
         .map(|s| s.to_string())
         .or_else(|| keyring_mgr.for_storage(&storage).access_token());
 
@@ -247,7 +336,7 @@ pub fn get_attachment(
         _ => attempt_attachment_token_refresh(
             initial_server_url,
             &storage_mgr,
-            &keyring_mgr,
+            keyring_mgr,
             &storage,
         ),
     };
@@ -319,12 +408,12 @@ pub fn get_attachment(
     let dest_path = target_dir.join(&safe_filename);
 
     let cached_path = preview_dir.join(&safe_filename);
-    match read_cached_attachment(generation, &cached_path, expected_size) {
+    match read_cached_attachment_in_vault(vault_mgr, generation, &cached_path, expected_size) {
         Ok(Some(cached_bytes)) => {
             let result = if cached_path == dest_path {
-                crate::daemon::guard_session_output(generation)
+                crate::daemon::guard_session_output_in_vault(vault_mgr, generation)
             } else {
-                publish_attachment(generation, &dest_path, &cached_bytes)
+                publish_attachment_in_vault(vault_mgr, generation, &dest_path, &cached_bytes)
             };
             let _output = match result {
                 Ok(gate) => gate,
@@ -393,7 +482,7 @@ pub fn get_attachment(
             if let Some(new_token) = attempt_attachment_token_refresh(
                 raw_server_url,
                 &storage_mgr,
-                &keyring_mgr,
+                keyring_mgr,
                 &storage,
             ) {
                 active_token = new_token;
@@ -673,63 +762,26 @@ pub fn get_attachment(
         }
     };
 
-    // Resolve attachment key and decrypt binary attachment blob
-    let att_key: Option<crate::crypto::SymmetricCryptoKey> = {
-        if let Some(resp) = crate::daemon::send_daemon_request(&serde_json::json!({
-            "action": "get_attachment_key",
-            "item_id": item_id,
-            "attachment_id": attachment_id,
-            "expected_lock_generation": generation
-        })) {
-            if let Some(key_b64) = resp.get("key_b64").and_then(|v| v.as_str()) {
-                if let Ok(key_bytes) = BASE64.decode(key_b64) {
-                    crate::crypto::parse_symmetric_key_from_decrypted_bytes(&key_bytes)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    };
+    // Resolve attachment key strictly inside the daemon without exposing raw keys over IPC.
+    let att_key = vault_mgr.resolve_attachment_key(item_id, attachment_id);
 
     let bytes = if let Some(ref k) = att_key {
         match crate::crypto::decrypt_attachment_blob(&bytes, k) {
             Ok(decrypted) => decrypted,
             Err(e) => {
-                return AttachmentResponse {
-                    ok: false,
-                    error: Some(format!("Failed to decrypt attachment: {:?}", e)),
-                    path: None,
-                    filename: None,
-                    action: None,
-                    is_image: None,
-                    is_text: None,
-                    text_content: None,
-                    size: None,
-                };
+                return AttachmentResponse::failed(format!(
+                    "Failed to decrypt attachment: {:?}",
+                    e
+                ));
             }
         }
     } else {
-        return AttachmentResponse {
-            ok: false,
-            error: Some(
-                "Vault is locked or decryption key is unavailable. Please unlock your vault first."
-                    .to_string(),
-            ),
-            path: None,
-            filename: None,
-            action: None,
-            is_image: None,
-            is_text: None,
-            text_content: None,
-            size: None,
-        };
+        return AttachmentResponse::failed(
+            "Unable to resolve attachment decryption key (vault locked, missing attachment, or invalid key).",
+        );
     };
 
-    let _output = match publish_attachment(generation, &dest_path, &bytes) {
+    let _output = match publish_attachment_in_vault(vault_mgr, generation, &dest_path, &bytes) {
         Ok(gate) => gate,
         Err(error) => return AttachmentResponse::failed(error.to_string()),
     };
@@ -737,12 +789,47 @@ pub fn get_attachment(
     build_attachment_response(&dest_path, &safe_filename, preview, &bytes)
 }
 
+fn publish_attachment_in_vault(
+    vault_mgr: &crate::vault::VaultManager,
+    generation: u64,
+    path: &Path,
+    bytes: &[u8],
+) -> std::io::Result<fs::File> {
+    let output = crate::daemon::guard_session_output_in_vault(vault_mgr, generation)?;
+    crate::fs_util::atomic_write_file(path, bytes, 0o600)?;
+    Ok(output)
+}
+
+#[cfg(test)]
 fn publish_attachment(generation: u64, path: &Path, bytes: &[u8]) -> std::io::Result<fs::File> {
     let output = crate::daemon::guard_session_output(generation)?;
     crate::fs_util::atomic_write_file(path, bytes, 0o600)?;
     Ok(output)
 }
 
+fn read_cached_attachment_in_vault(
+    vault_mgr: &crate::vault::VaultManager,
+    generation: u64,
+    path: &Path,
+    expected_size: Option<u64>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let Ok(bytes) = fs::read(path) else {
+        return Ok(None);
+    };
+    if is_cached_file_valid(path, expected_size, &bytes) {
+        return Ok(Some(bytes));
+    }
+    let _output = crate::daemon::guard_session_output_in_vault(vault_mgr, generation)?;
+    crate::log_warn!(
+        "omawarden:attachment",
+        "Cached attachment {:?} is dirty or un-decrypted ciphertext. Purging and re-downloading.",
+        path
+    );
+    let _ = fs::remove_file(path);
+    Ok(None)
+}
+
+#[cfg(test)]
 fn read_cached_attachment(
     generation: u64,
     path: &Path,
@@ -1223,7 +1310,8 @@ mod tests {
 
         // Now download the attachment without network access (using fake token)
         env.set_var("OMAWARDEN_DATA_DIR", temp_dir.path());
-        let res = get_attachment(
+        let res = download_attachment_in_daemon(
+            &_daemon.state.vault_mgr,
             "test_item_999",
             "att_999",
             "test_file.txt",
@@ -1309,7 +1397,8 @@ mod tests {
         env.set_var("OMAWARDEN_DATA_DIR", temp_dir.path());
         env.set_var("PATH", bin_dir.path());
 
-        let preview_res = get_attachment(
+        let preview_res = download_attachment_in_daemon(
+            &_daemon.state.vault_mgr,
             "item_pure",
             "att_pure",
             "note.txt",
@@ -1318,7 +1407,8 @@ mod tests {
             Some("fake_token"),
             None,
         );
-        let download_res = get_attachment(
+        let download_res = download_attachment_in_daemon(
+            &_daemon.state.vault_mgr,
             "item_pure",
             "att_pure",
             "note.txt",
@@ -1559,7 +1649,8 @@ mod tests {
 
         env.set_var("OMAWARDEN_DATA_DIR", data_dir.path());
 
-        let res = get_attachment(
+        let res = download_attachment_in_daemon(
+            &_daemon.state.vault_mgr,
             "item_large",
             "att_large",
             "large.bin",
@@ -1638,7 +1729,8 @@ mod tests {
         env.set_var("XDG_CONFIG_HOME", config_dir.path());
         env.set_var("OMAWARDEN_DATA_DIR", data_dir.path());
 
-        let res = get_attachment(
+        let res = download_attachment_in_daemon(
+            &_daemon.state.vault_mgr,
             "item_stream",
             "att_stream",
             "stream.bin",
@@ -1656,6 +1748,152 @@ mod tests {
             "Unexpected error: {}",
             err
         );
+
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn test_get_attachment_downloads_and_decrypts_in_daemon_without_key_export() {
+        let mut env = crate::test_support::TestEnv::isolated();
+        use std::io::{Read, Write};
+
+        let user_key = crate::crypto::SymmetricCryptoKey {
+            enc_key: crate::locked::LockedKey32::from_array([0x11u8; 32]),
+            mac_key: Some(crate::locked::LockedKey32::from_array([0x22u8; 32])),
+        };
+        let att_key = crate::crypto::SymmetricCryptoKey {
+            enc_key: crate::locked::LockedKey32::from_array([0x33u8; 32]),
+            mac_key: Some(crate::locked::LockedKey32::from_array([0x44u8; 32])),
+        };
+        let mut att_key_raw = Vec::with_capacity(64);
+        att_key_raw.extend_from_slice(&att_key.enc_key);
+        att_key_raw.extend_from_slice(att_key.mac_key.as_ref().unwrap());
+        let att_key_enc = user_key.encrypt(&att_key_raw).unwrap();
+
+        let keyed_blob =
+            crate::crypto::encrypt_attachment_blob(b"keyed attachment secret", &att_key).unwrap();
+        let legacy_blob =
+            crate::crypto::encrypt_attachment_blob(b"legacy attachment secret", &user_key).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_url = format!("http://127.0.0.1:{}", port);
+
+        let keyed_blob_srv = keyed_blob.clone();
+        let legacy_blob_srv = legacy_blob.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok(mut stream) = crate::test_support::accept_tcp_bounded(
+                    &listener,
+                    crate::test_support::MOCK_IO_TIMEOUT,
+                ) else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("GET /api/ciphers/item-1/attachment/att-keyed") {
+                    &keyed_blob_srv
+                } else if req.contains("GET /api/ciphers/item-1/attachment/att-legacy")
+                    || req.contains("GET /api/ciphers/item-1/attachment/att-missing")
+                {
+                    &legacy_blob_srv
+                } else {
+                    continue;
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let storage_mgr = StorageManager::new(data_dir.path().join("data.json"));
+        let storage = VaultStorage {
+            server_url: server_url.clone(),
+            user_email: "test@example.invalid".into(),
+            credential_id: Some(CREDENTIAL_ID.into()),
+            ciphers: vec![serde_json::json!({
+                "id": "item-1",
+                "attachments": [
+                    { "id": "att-keyed", "fileName": "keyed.txt", "key": att_key_enc },
+                    { "id": "att-legacy", "fileName": "legacy.txt" }
+                ]
+            })],
+            ..Default::default()
+        };
+        storage_mgr.save(&storage).unwrap();
+
+        let keyring = KeyringManager::new("mock");
+        assert!(keyring.for_storage(&storage).store_token(
+            "access_token",
+            "eyJhbGciOiJub25lIn0.eyJleHAiOjQ3MDAwMDAwMDB9.sig"
+        ));
+        env.set_var("OMAWARDEN_DATA_DIR", data_dir.path());
+
+        let vault = std::sync::Arc::new(crate::vault::VaultManager::new(
+            &server_url,
+            Some(storage_mgr),
+            Some(keyring),
+        ));
+        *vault.user_key.write().unwrap() = Some(user_key);
+        *vault.is_unlocked.write().unwrap() = true;
+        let _daemon = crate::test_support::TestDaemon::start(vault);
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let out_str = out_dir.path().to_str().unwrap();
+
+        // 1. Standard attachment with per-attachment key succeeds over IPC
+        let keyed_res = get_attachment(
+            "item-1",
+            "att-keyed",
+            "keyed.txt",
+            Some(out_str),
+            false,
+            None,
+            None,
+        );
+        assert!(keyed_res.ok, "keyed download failed: {:?}", keyed_res.error);
+        assert_eq!(
+            fs::read_to_string(out_dir.path().join("keyed.txt")).unwrap(),
+            "keyed attachment secret"
+        );
+
+        // 2. Legacy attachment without att.key succeeds inside daemon without key export
+        let legacy_res = get_attachment(
+            "item-1",
+            "att-legacy",
+            "legacy.txt",
+            Some(out_str),
+            false,
+            None,
+            None,
+        );
+        assert!(
+            legacy_res.ok,
+            "legacy download failed: {:?}",
+            legacy_res.error
+        );
+        assert_eq!(
+            fs::read_to_string(out_dir.path().join("legacy.txt")).unwrap(),
+            "legacy attachment secret"
+        );
+
+        // 3. Missing attachment ID fails closed even when server returns a blob encrypted with user_key
+        let missing_res = get_attachment(
+            "item-1",
+            "att-missing",
+            "missing.txt",
+            Some(out_str),
+            false,
+            None,
+            None,
+        );
+        assert!(!missing_res.ok, "missing attachment ID must fail closed");
+        assert!(!out_dir.path().join("missing.txt").exists());
 
         let _ = handle.join();
     }
