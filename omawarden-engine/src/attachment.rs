@@ -153,6 +153,15 @@ pub fn clean_previews(item_id: Option<&str>) -> io::Result<()> {
     clear_preview_attachments()
 }
 
+fn expand_tilde(raw: &str) -> String {
+    if raw.starts_with('~') {
+        let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        raw.replacen('~', &home, 1)
+    } else {
+        raw.to_string()
+    }
+}
+
 fn resolve_client_output_dir(output_dir: Option<&str>, preview: bool) -> Option<String> {
     if preview {
         return None;
@@ -161,12 +170,7 @@ fn resolve_client_output_dir(output_dir: Option<&str>, preview: bool) -> Option<
     if raw.is_empty() {
         return Some(String::new());
     }
-    let expanded = if raw.starts_with('~') {
-        let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        raw.replacen('~', &home, 1)
-    } else {
-        raw.to_string()
-    };
+    let expanded = expand_tilde(raw);
     let path = PathBuf::from(&expanded);
     let absolute = if path.is_relative() {
         env::current_dir()
@@ -260,17 +264,27 @@ pub fn get_attachment(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct AttachmentDownloadRequest<'a> {
+    pub(crate) item_id: &'a str,
+    pub(crate) attachment_id: &'a str,
+    pub(crate) filename: &'a str,
+    pub(crate) output_dir: Option<&'a str>,
+    pub(crate) preview: bool,
+    pub(crate) expected_lock_generation: Option<u64>,
+}
+
 pub(crate) fn download_attachment_in_daemon(
     vault_mgr: &crate::vault::VaultManager,
-    item_id: &str,
-    attachment_id: &str,
-    filename: &str,
-    output_dir: Option<&str>,
-    preview: bool,
+    req: &AttachmentDownloadRequest<'_>,
     session_token_override: Option<&str>,
-    expected_lock_generation: Option<u64>,
 ) -> AttachmentResponse {
+    let item_id = req.item_id;
+    let attachment_id = req.attachment_id;
+    let filename = req.filename;
+    let output_dir = req.output_dir;
+    let preview = req.preview;
+    let expected_lock_generation = req.expected_lock_generation;
+
     if item_id.is_empty() || attachment_id.is_empty() {
         return AttachmentResponse::failed("Item ID and Attachment ID are required.");
     }
@@ -295,7 +309,7 @@ pub(crate) fn download_attachment_in_daemon(
     } else {
         crate::config::DEFAULT_MAX_ATTACHMENT_SIZE_MB * 1024 * 1024
     };
-    let storage_mgr = StorageManager::default();
+    let storage_mgr = &vault_mgr.storage_mgr;
     let storage = storage_mgr.load();
     if storage.scoped_credential_id() != Some(&session.credential_id) {
         return AttachmentResponse::failed("Vault account changed. Retry the attachment request.");
@@ -333,12 +347,9 @@ pub(crate) fn download_attachment_in_daemon(
 
     let token_val = match initial_token {
         Some(ref t) if !t.is_empty() && !crate::auth::is_jwt_expired(t) => Some(t.clone()),
-        _ => attempt_attachment_token_refresh(
-            initial_server_url,
-            &storage_mgr,
-            keyring_mgr,
-            &storage,
-        ),
+        _ => {
+            attempt_attachment_token_refresh(initial_server_url, storage_mgr, keyring_mgr, &storage)
+        }
     };
 
     let active_token = match token_val {
@@ -376,13 +387,7 @@ pub(crate) fn download_attachment_in_daemon(
         preview_dir.clone()
     } else {
         let dest_dir_str = output_dir.unwrap_or(&cfg.download_dir);
-        let expanded = if dest_dir_str.starts_with('~') {
-            let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            dest_dir_str.replacen('~', &home, 1)
-        } else {
-            dest_dir_str.to_string()
-        };
-        PathBuf::from(expanded)
+        PathBuf::from(expand_tilde(dest_dir_str))
     };
 
     let dir_res = if preview {
@@ -479,12 +484,9 @@ pub(crate) fn download_attachment_in_daemon(
                 item_id,
                 attachment_id
             );
-            if let Some(new_token) = attempt_attachment_token_refresh(
-                raw_server_url,
-                &storage_mgr,
-                keyring_mgr,
-                &storage,
-            ) {
+            if let Some(new_token) =
+                attempt_attachment_token_refresh(raw_server_url, storage_mgr, keyring_mgr, &storage)
+            {
                 active_token = new_token;
                 crate::log_info!(
                     "omawarden:attachment",
@@ -789,22 +791,57 @@ pub(crate) fn download_attachment_in_daemon(
     build_attachment_response(&dest_path, &safe_filename, preview, &bytes)
 }
 
+fn publish_attachment_with_guard(
+    guard: impl FnOnce() -> std::io::Result<fs::File>,
+    path: &Path,
+    bytes: &[u8],
+) -> std::io::Result<fs::File> {
+    let output = guard()?;
+    crate::fs_util::atomic_write_file(path, bytes, 0o600)?;
+    Ok(output)
+}
+
 fn publish_attachment_in_vault(
     vault_mgr: &crate::vault::VaultManager,
     generation: u64,
     path: &Path,
     bytes: &[u8],
 ) -> std::io::Result<fs::File> {
-    let output = crate::daemon::guard_session_output_in_vault(vault_mgr, generation)?;
-    crate::fs_util::atomic_write_file(path, bytes, 0o600)?;
-    Ok(output)
+    publish_attachment_with_guard(
+        || crate::daemon::guard_session_output_in_vault(vault_mgr, generation),
+        path,
+        bytes,
+    )
 }
 
 #[cfg(test)]
 fn publish_attachment(generation: u64, path: &Path, bytes: &[u8]) -> std::io::Result<fs::File> {
-    let output = crate::daemon::guard_session_output(generation)?;
-    crate::fs_util::atomic_write_file(path, bytes, 0o600)?;
-    Ok(output)
+    publish_attachment_with_guard(
+        || crate::daemon::guard_session_output(generation),
+        path,
+        bytes,
+    )
+}
+
+fn read_cached_attachment_with_guard(
+    guard: impl FnOnce() -> std::io::Result<fs::File>,
+    path: &Path,
+    expected_size: Option<u64>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let Ok(bytes) = fs::read(path) else {
+        return Ok(None);
+    };
+    if is_cached_file_valid(path, expected_size, &bytes) {
+        return Ok(Some(bytes));
+    }
+    let _output = guard()?;
+    crate::log_warn!(
+        "omawarden:attachment",
+        "Cached attachment {:?} is dirty or un-decrypted ciphertext. Purging and re-downloading.",
+        path
+    );
+    let _ = fs::remove_file(path);
+    Ok(None)
 }
 
 fn read_cached_attachment_in_vault(
@@ -813,20 +850,11 @@ fn read_cached_attachment_in_vault(
     path: &Path,
     expected_size: Option<u64>,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    let Ok(bytes) = fs::read(path) else {
-        return Ok(None);
-    };
-    if is_cached_file_valid(path, expected_size, &bytes) {
-        return Ok(Some(bytes));
-    }
-    let _output = crate::daemon::guard_session_output_in_vault(vault_mgr, generation)?;
-    crate::log_warn!(
-        "omawarden:attachment",
-        "Cached attachment {:?} is dirty or un-decrypted ciphertext. Purging and re-downloading.",
-        path
-    );
-    let _ = fs::remove_file(path);
-    Ok(None)
+    read_cached_attachment_with_guard(
+        || crate::daemon::guard_session_output_in_vault(vault_mgr, generation),
+        path,
+        expected_size,
+    )
 }
 
 #[cfg(test)]
@@ -835,20 +863,11 @@ fn read_cached_attachment(
     path: &Path,
     expected_size: Option<u64>,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    let Ok(bytes) = fs::read(path) else {
-        return Ok(None);
-    };
-    if is_cached_file_valid(path, expected_size, &bytes) {
-        return Ok(Some(bytes));
-    }
-    let _output = crate::daemon::guard_session_output(generation)?;
-    crate::log_warn!(
-        "omawarden:attachment",
-        "Cached attachment {:?} is dirty or un-decrypted ciphertext. Purging and re-downloading.",
-        path
-    );
-    let _ = fs::remove_file(path);
-    Ok(None)
+    read_cached_attachment_with_guard(
+        || crate::daemon::guard_session_output(generation),
+        path,
+        expected_size,
+    )
 }
 
 fn attempt_attachment_token_refresh(
@@ -1126,9 +1145,15 @@ mod tests {
     use crate::test_support::CREDENTIAL_ID;
 
     fn unlocked_daemon() -> crate::test_support::TestDaemon {
+        unlocked_daemon_with_storage(None)
+    }
+
+    fn unlocked_daemon_with_storage(
+        storage: Option<StorageManager>,
+    ) -> crate::test_support::TestDaemon {
         let vault = std::sync::Arc::new(crate::vault::VaultManager::new(
             "",
-            None,
+            storage,
             Some(KeyringManager::new("mock")),
         ));
         vault.storage.write().unwrap().credential_id = Some(CREDENTIAL_ID.into());
@@ -1284,7 +1309,6 @@ mod tests {
     #[test]
     fn cached_preview_download_uses_only_the_active_slot() {
         let mut env = crate::test_support::TestEnv::isolated();
-        let _daemon = unlocked_daemon();
         let temp_dir = tempfile::tempdir().unwrap();
         let dl_target = temp_dir.path().to_str().unwrap();
         let storage = StorageManager::new(temp_dir.path().join("data.json"));
@@ -1294,6 +1318,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+        let _daemon = unlocked_daemon_with_storage(Some(storage));
 
         // Create a simulated preview cache file in preview_dir/test_file.txt
         let preview_dir = preview_root()
@@ -1312,13 +1337,15 @@ mod tests {
         env.set_var("OMAWARDEN_DATA_DIR", temp_dir.path());
         let res = download_attachment_in_daemon(
             &_daemon.state.vault_mgr,
-            "test_item_999",
-            "att_999",
-            "test_file.txt",
-            Some(dl_target),
-            false,
+            &AttachmentDownloadRequest {
+                item_id: "test_item_999",
+                attachment_id: "att_999",
+                filename: "test_file.txt",
+                output_dir: Some(dl_target),
+                preview: false,
+                expected_lock_generation: None,
+            },
             Some("fake_token"),
-            None,
         );
         let cleaned = clean_previews(Some("test_item_999"));
 
@@ -1363,7 +1390,6 @@ mod tests {
     #[test]
     fn test_attachment_download_and_preview_return_path_without_desktop_side_effects() {
         let mut env = crate::test_support::TestEnv::isolated();
-        let _daemon = unlocked_daemon();
         let temp_dir = tempfile::tempdir().unwrap();
         let dl_target = temp_dir.path().to_str().unwrap();
         let storage = StorageManager::new(temp_dir.path().join("data.json"));
@@ -1373,6 +1399,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+        let _daemon = unlocked_daemon_with_storage(Some(storage));
 
         let preview_dir = preview_root()
             .join(CREDENTIAL_ID)
@@ -1399,23 +1426,27 @@ mod tests {
 
         let preview_res = download_attachment_in_daemon(
             &_daemon.state.vault_mgr,
-            "item_pure",
-            "att_pure",
-            "note.txt",
-            Some(dl_target),
-            true,
+            &AttachmentDownloadRequest {
+                item_id: "item_pure",
+                attachment_id: "att_pure",
+                filename: "note.txt",
+                output_dir: Some(dl_target),
+                preview: true,
+                expected_lock_generation: None,
+            },
             Some("fake_token"),
-            None,
         );
         let download_res = download_attachment_in_daemon(
             &_daemon.state.vault_mgr,
-            "item_pure",
-            "att_pure",
-            "note.txt",
-            Some(dl_target),
-            false,
+            &AttachmentDownloadRequest {
+                item_id: "item_pure",
+                attachment_id: "att_pure",
+                filename: "note.txt",
+                output_dir: Some(dl_target),
+                preview: false,
+                expected_lock_generation: None,
+            },
             Some("fake_token"),
-            None,
         );
 
         let cleaned = clean_previews(Some("item_pure"));
@@ -1611,7 +1642,6 @@ mod tests {
     #[test]
     fn test_attachment_download_rejects_oversized_advertised_content_length() {
         let mut env = crate::test_support::TestEnv::isolated();
-        let _daemon = unlocked_daemon();
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1648,16 +1678,19 @@ mod tests {
         .unwrap();
 
         env.set_var("OMAWARDEN_DATA_DIR", data_dir.path());
+        let daemon = unlocked_daemon_with_storage(Some(StorageManager::new(data_json)));
 
         let res = download_attachment_in_daemon(
-            &_daemon.state.vault_mgr,
-            "item_large",
-            "att_large",
-            "large.bin",
-            None,
-            false,
+            &daemon.state.vault_mgr,
+            &AttachmentDownloadRequest {
+                item_id: "item_large",
+                attachment_id: "att_large",
+                filename: "large.bin",
+                output_dir: None,
+                preview: false,
+                expected_lock_generation: None,
+            },
             Some("fake_token"),
-            None,
         );
 
         assert!(!res.ok);
@@ -1675,7 +1708,6 @@ mod tests {
     #[test]
     fn test_attachment_download_rejects_stream_overflow() {
         let mut env = crate::test_support::TestEnv::isolated();
-        let _daemon = unlocked_daemon();
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1726,18 +1758,21 @@ mod tests {
         )
         .unwrap();
 
+        let daemon = unlocked_daemon_with_storage(Some(StorageManager::new(data_json)));
         env.set_var("XDG_CONFIG_HOME", config_dir.path());
         env.set_var("OMAWARDEN_DATA_DIR", data_dir.path());
 
         let res = download_attachment_in_daemon(
-            &_daemon.state.vault_mgr,
-            "item_stream",
-            "att_stream",
-            "stream.bin",
-            None,
-            false,
+            &daemon.state.vault_mgr,
+            &AttachmentDownloadRequest {
+                item_id: "item_stream",
+                attachment_id: "att_stream",
+                filename: "stream.bin",
+                output_dir: None,
+                preview: false,
+                expected_lock_generation: None,
+            },
             Some("fake_token"),
-            None,
         );
 
         assert!(!res.ok);

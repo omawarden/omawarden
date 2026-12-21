@@ -1775,9 +1775,31 @@ fn test_attachment_download_capability_and_generation_guard() {
         "ping.capabilities must advertise 'attachment_download': {ping}"
     );
 
+    // Verify locked attachment_download is rejected without refreshing idle activity
+    let stale_time = Instant::now() - Duration::from_secs(600);
+    *state.last_activity.lock().unwrap() = stale_time;
+    let locked_resp = send_req(json!({
+        "action": "attachment_download",
+        "item_id": "item-1",
+        "attachment_id": "att-1",
+        "filename": "file.txt"
+    }));
+    assert_eq!(locked_resp["ok"], false);
+    assert!(
+        locked_resp["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("locked"),
+        "Locked attachment_download must fail closed: {locked_resp}"
+    );
+    assert_eq!(
+        *state.last_activity.lock().unwrap(),
+        stale_time,
+        "Rejected locked attachment_download must not refresh idle activity"
+    );
+
     // Unlock and verify mismatched expected_lock_generation is rejected without refreshing idle activity
     *state.vault_mgr.is_unlocked.write().unwrap() = true;
-    let stale_time = Instant::now() - Duration::from_secs(600);
     *state.last_activity.lock().unwrap() = stale_time;
 
     let mismatch = send_req(json!({

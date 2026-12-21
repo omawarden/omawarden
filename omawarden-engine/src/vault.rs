@@ -5561,5 +5561,16 @@ esac
             .resolve_attachment_key("org-unkeyed", "att-legacy")
             .expect("legacy org attachment");
         assert_eq!(legacy_org.enc_key, org_key.enc_key);
+
+        // Missing cipher ID must fail closed
+        assert!(vault
+            .resolve_attachment_key("does-not-exist", "att-valid")
+            .is_none());
+
+        // Locked vault must fail closed even for a valid attachment
+        *vault.is_unlocked.write().unwrap() = false;
+        assert!(vault
+            .resolve_attachment_key("personal-unkeyed", "att-valid")
+            .is_none());
     }
 }
