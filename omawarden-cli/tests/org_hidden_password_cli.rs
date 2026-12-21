@@ -19,6 +19,9 @@ const HIDDEN_FIELD_VALUE: &str = "hidden-field-value";
 const VISIBLE_FIELD_VALUE: &str = "visible-value";
 const PERSONAL_PASSWORD: &str = "personal-pw";
 const PERSONAL_TOTP_SEED: &str = "GEZDGNBVGY3TQOJQ";
+const CARD_SECURITY_CODE: &str = "987";
+const SSH_PRIVATE_KEY: &str =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture-ssh-private\n-----END OPENSSH PRIVATE KEY-----";
 
 struct Daemon(Child);
 impl Drop for Daemon {
@@ -154,6 +157,49 @@ impl TestEnv {
                     "passwordHistory": [
                         { "password": enc(&org_key, HIDDEN_HISTORY_PASSWORD), "lastUsedDate": "2025-01-01T00:00:00Z" }
                     ],
+                    "revisionDate": "2026-01-01T00:00:00Z"
+                },
+                {
+                    "id": "org-card-1",
+                    "organizationId": "org-1",
+                    "folderId": null,
+                    "type": 3,
+                    "name": enc(&org_key, "Shared Card"),
+                    "notes": null,
+                    "favorite": false,
+                    "edit": true,
+                    "viewPassword": false,
+                    "permissions": { "delete": true, "restore": true },
+                    "collectionIds": ["col-hidden"],
+                    "card": {
+                        "cardholderName": enc(&org_key, "Hidden Holder"),
+                        "brand": enc(&org_key, "Visa"),
+                        "number": enc(&org_key, "4111222233334444"),
+                        "expMonth": enc(&org_key, "12"),
+                        "expYear": enc(&org_key, "2030"),
+                        "code": enc(&org_key, CARD_SECURITY_CODE)
+                    },
+                    "fields": [],
+                    "revisionDate": "2026-01-01T00:00:00Z"
+                },
+                {
+                    "id": "org-ssh-1",
+                    "organizationId": "org-1",
+                    "folderId": null,
+                    "type": 5,
+                    "name": enc(&org_key, "Shared SSH Key"),
+                    "notes": null,
+                    "favorite": false,
+                    "edit": true,
+                    "viewPassword": false,
+                    "permissions": { "delete": true, "restore": true },
+                    "collectionIds": ["col-hidden"],
+                    "sshKey": {
+                        "privateKey": enc(&org_key, SSH_PRIVATE_KEY),
+                        "publicKey": enc(&org_key, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture"),
+                        "keyFingerprint": enc(&org_key, "SHA256:fixture")
+                    },
+                    "fields": [],
                     "revisionDate": "2026-01-01T00:00:00Z"
                 },
                 {
@@ -295,13 +341,23 @@ fn hidden_passwords_are_withheld_from_every_read_surface() {
     }
 
     // 3. Clipboard copy must refuse and never place the secret on the clipboard.
-    let copy = env.run_cli(&["copy", "org-cipher-1", "--password", "--json"]);
+    // `copy` has no `--json` flag (it always prints JSON), so passing one would
+    // only exercise clap and hide a regression in the permission guard.
+    let copy = env.run_cli(&["copy", "org-cipher-1", "--password"]);
     let copy_stdout = stdout_of(&copy);
     assert!(
         !copy.status.success(),
         "copy must fail closed: {copy_stdout}"
     );
     assert_withholds_secrets("copy --password output", &copy_stdout);
+    let copy_error = serde_json::from_str::<Value>(&copy_stdout)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    assert!(
+        copy_error.to_lowercase().contains("hidden"),
+        "expected a hidden-password permission error from copy, got: {copy_stdout}"
+    );
     let selection = env.temp.path().join("selection");
     let selection_text = fs::read_to_string(&selection).unwrap_or_default();
     assert!(
@@ -397,4 +453,90 @@ fn hidden_passwords_are_withheld_from_every_read_surface() {
     let personal_totp_body: Value = serde_json::from_str(&stdout_of(&personal_totp)).unwrap();
     assert_eq!(personal_totp_body["ok"], true);
     assert_eq!(personal_totp_body["code"].as_str().unwrap().len(), 6);
+}
+
+#[test]
+fn hide_passwords_boundary_keeps_card_code_and_ssh_private_key_readable() {
+    let env = TestEnv::new();
+    let _daemon = env.spawn_and_unlock_daemon();
+
+    // ADR-0038 boundary: `viewPassword == false` mirrors `bitwarden/clients`
+    // and redacts only Login secrets and Hidden custom fields. Card security
+    // codes and SSH private keys stay readable. This test is the tripwire if
+    // that boundary is ever widened or narrowed.
+    let card = env.run_cli(&["vault", "get", "org-card-1", "--json"]);
+    assert!(
+        card.status.success(),
+        "vault get card failed: {}",
+        stdout_of(&card)
+    );
+    let card_body: Value = serde_json::from_str(&stdout_of(&card)).unwrap();
+    assert_eq!(card_body["item"]["view_password"], false);
+    assert_eq!(card_body["item"]["card"]["code"], CARD_SECURITY_CODE);
+
+    let card_field = env.run_cli(&["vault", "get", "org-card-1", "-f", "card.code", "--json"]);
+    assert!(
+        card_field.status.success(),
+        "card.code selector must stay readable: {}",
+        stdout_of(&card_field)
+    );
+    let card_field_body: Value = serde_json::from_str(&stdout_of(&card_field)).unwrap();
+    assert_eq!(card_field_body["value"], CARD_SECURITY_CODE);
+
+    let ssh = env.run_cli(&["vault", "get", "org-ssh-1", "--json"]);
+    assert!(
+        ssh.status.success(),
+        "vault get ssh key failed: {}",
+        stdout_of(&ssh)
+    );
+    let ssh_body: Value = serde_json::from_str(&stdout_of(&ssh)).unwrap();
+    assert_eq!(ssh_body["item"]["view_password"], false);
+    assert_eq!(ssh_body["item"]["ssh_key"]["private_key"], SSH_PRIVATE_KEY);
+
+    let ssh_field = env.run_cli(&[
+        "vault",
+        "get",
+        "org-ssh-1",
+        "-f",
+        "ssh.private_key",
+        "--json",
+    ]);
+    assert!(
+        ssh_field.status.success(),
+        "ssh.private_key selector must stay readable: {}",
+        stdout_of(&ssh_field)
+    );
+    let ssh_field_body: Value = serde_json::from_str(&stdout_of(&ssh_field)).unwrap();
+    assert_eq!(ssh_field_body["value"], SSH_PRIVATE_KEY);
+
+    let copy = env.run_cli(&["copy", "org-ssh-1", "--private-key"]);
+    assert!(
+        copy.status.success(),
+        "copy --private-key must stay readable: status={:?} stdout={} stderr={}",
+        copy.status,
+        stdout_of(&copy),
+        String::from_utf8_lossy(&copy.stderr)
+    );
+    let selection = env.temp.path().join("selection");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let copied = loop {
+        if let Ok(text) = fs::read_to_string(&selection) {
+            if !text.is_empty() {
+                break text;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "private key never reached the clipboard"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(copied, SSH_PRIVATE_KEY);
+
+    // A `viewPassword == false` Login cipher still withholds its secrets, so
+    // the Card/SSH boundary did not narrow the Login redaction.
+    let login = env.run_cli(&["vault", "get", "org-cipher-1", "--json"]);
+    assert!(login.status.success());
+    let login_body: Value = serde_json::from_str(&stdout_of(&login)).unwrap();
+    assert_eq!(login_body["item"]["login"]["password"], Value::Null);
 }

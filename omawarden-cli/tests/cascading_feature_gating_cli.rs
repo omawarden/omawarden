@@ -18,6 +18,19 @@ impl Drop for ChildGuard {
     }
 }
 
+struct DaemonStopGuard(std::path::PathBuf);
+
+impl Drop for DaemonStopGuard {
+    fn drop(&mut self) {
+        if let Ok(mut stream) = UnixStream::connect(&self.0) {
+            let _ = stream.write_all(b"{\"action\":\"stop\",\"admin\":true}\n");
+            let mut reply = String::new();
+            let mut reader = BufReader::new(stream);
+            let _ = reader.read_line(&mut reply);
+        }
+    }
+}
+
 fn write_test_executable(path: &std::path::Path, content: impl AsRef<[u8]>) {
     let mut child = Command::new("sh")
         .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
@@ -69,6 +82,7 @@ fn seed_disabled_ssh_key_capabilities(dir: &std::path::Path, server_url: &str) {
 fn test_ssh_key_create_gating_and_override() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
+    let _daemon_cleanup = DaemonStopGuard(dir.join("omawarden.sock"));
 
     let server_url = "http://127.0.0.1:45099";
     let config_path = dir.join("config.json");
@@ -178,6 +192,7 @@ fn test_ssh_key_create_gating_and_override() {
 fn test_ssh_key_import_gating_and_override() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
+    let _daemon_cleanup = DaemonStopGuard(dir.join("omawarden.sock"));
 
     let server_url = "http://127.0.0.1:45098";
     let config_path = dir.join("config.json");
@@ -287,6 +302,7 @@ fn test_ssh_key_import_gating_and_override() {
 fn test_ssh_agent_command_gating_and_override() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
+    let _daemon_cleanup = DaemonStopGuard(dir.join("omawarden.sock"));
 
     let server_url = "http://127.0.0.1:45097";
     let config_path = dir.join("config.json");
@@ -641,6 +657,7 @@ const GATING_SENTINEL: &str = "Upstream server does not support 'ssh-key-vault-i
 fn test_gating_vaultwarden_1374_passes_without_flags() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
+    let _daemon_cleanup = DaemonStopGuard(dir.join("omawarden.sock"));
 
     let (server_url, running, handle) = spawn_capability_server(
         json!({
@@ -773,6 +790,7 @@ fn test_gating_vaultwarden_1300_recommends_upgrade() {
 fn test_gating_vaultwarden_1374_ssh_agent_passes() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
+    let _daemon_cleanup = DaemonStopGuard(dir.join("omawarden.sock"));
 
     let (server_url, running, handle) = spawn_capability_server(
         json!({

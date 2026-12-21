@@ -72,7 +72,10 @@ additionally requires `--force`.
 
 `scripts/verify-bitwarden-interop.sh` is the interoperability gate. It starts a
 throwaway Vaultwarden, builds a fixture covering all five cipher types, and
-round-trips every format through the official `bw` CLI in both directions.
+round-trips every format through the official `bw` CLI in both directions for
+both PBKDF2-SHA256 and Argon2id accounts (plus fail-closed Argon2id KDF bounds
+checks). Pass `--argon2` or `--pbkdf2` (or `--kdf <all|pbkdf2|argon2>`) to run
+a single KDF slice.
 
 ## Repository boundaries
 

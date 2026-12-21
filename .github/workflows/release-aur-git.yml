@@ -22,15 +22,31 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # pkgver() counts the commits reachable from the root, so the shallow
+          # default would resolve every push to ".r1.g<sha>".
+          fetch-depth: 0
 
       - name: Generate PKGBUILD
         run: |
+          set -euo pipefail
+
+          # AUR compares pkgver, and the deploy action only runs
+          # `makepkg --printsrcinfo`, which reads the literal and never calls
+          # pkgver(). Compute it here so the published metadata tracks the
+          # source tree; pkgver() still recomputes it inside a user's makepkg.
+          _ver=$(grep '^version = ' Cargo.toml | head -n 1 | cut -d'"' -f2 | cut -d'-' -f1)
+          _rev=$(git rev-list --count HEAD)
+          _hash=$(git rev-parse --short=7 HEAD)
+          PKGVER="${_ver}.r${_rev}.g${_hash}"
+          echo "pkgver=${PKGVER}"
+
           mkdir -p dist/aur-git
           cat << 'EOF' > dist/aur-git/PKGBUILD
           # Maintainer: icyleaf <icyleaf.cn at gmail dot com>
 
           pkgname=omawarden-git
-          pkgver=0.12.2.r0.g0000000
+          pkgver=@PKGVER@
           pkgrel=1
           pkgdesc="High-performance Bitwarden CLI and resident daemon (VCS build from develop branch)"
           arch=('x86_64' 'aarch64')
@@ -56,7 +72,10 @@ jobs:
 
           build() {
               cd "${srcdir}/omawarden"
-              cargo build --frozen --release --bin omawarden
+              # No vendor directory exists, so --frozen (offline) cannot resolve
+              # the registry. Fetch with the committed lock file, then build.
+              cargo fetch --locked
+              cargo build --locked --release --bin omawarden
           }
 
           package() {
@@ -67,11 +86,13 @@ jobs:
           }
           EOF
           sed -i 's/^          //' dist/aur-git/PKGBUILD
+          sed -i "s/@PKGVER@/${PKGVER}/" dist/aur-git/PKGBUILD
           cp packaging/omawarden-policy.install dist/aur-git/
 
       - name: Validate PKGBUILD syntax
         run: |
           bash -n dist/aur-git/PKGBUILD
+          grep -qE '^pkgver=[0-9]+\.[0-9]+\.[0-9]+\.r[0-9]+\.g[0-9a-f]{7}$' dist/aur-git/PKGBUILD
           echo "PKGBUILD syntax is valid."
 
       - name: Publish AUR package

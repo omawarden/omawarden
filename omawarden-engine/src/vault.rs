@@ -55,6 +55,10 @@ pub struct VaultItem {
     pub can_delete: bool,
     #[serde(default)]
     pub can_restore: bool,
+    /// Master Password reprompt setting, where 0 means none. `None` means
+    /// unknown, as in a reply from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reprompt: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1173,6 +1177,15 @@ pub(crate) fn extract_cipher_permissions(raw: &Value, is_org: bool) -> (bool, bo
         .or_else(|| raw.get("can_restore").and_then(Value::as_bool))
         .unwrap_or(default_val);
     (edit, view_password, can_delete, can_restore)
+}
+
+/// Reads the Master Password reprompt setting of a raw cipher. A missing value
+/// means none, and a value that is not a number counts as protected.
+pub(crate) fn extract_cipher_reprompt(raw: &Value) -> i64 {
+    match raw.get("reprompt") {
+        None | Some(Value::Null) => 0,
+        Some(value) => value.as_i64().unwrap_or(1),
+    }
 }
 
 pub fn is_fuzzy_match(pattern: &str, text: &str) -> bool {
@@ -2358,12 +2371,29 @@ impl VaultManager {
             }
         }
 
-        crate::log_error!(
-            "omawarden:vault",
-            "Keyring not available or failed to store renewed tokens. Locking session."
-        );
+        let detail = self
+            .keyring_mgr
+            .last_error()
+            .or_else(|| self.keyring_mgr.unavailable_reason());
+        if let Some(ref detail) = detail {
+            crate::log_error!(
+                "omawarden:vault",
+                "Keyring not available or failed to store renewed tokens ({}). Locking session.",
+                detail
+            );
+        } else {
+            crate::log_error!(
+                "omawarden:vault",
+                "Keyring not available or failed to store renewed tokens. Locking session."
+            );
+        }
         self.revoke_account(storage, generation);
-        Err("Failed to store renewed credentials in the keyring".into())
+        match detail {
+            Some(detail) => Err(format!(
+                "Failed to store renewed credentials in the keyring: {detail}"
+            )),
+            None => Err("Failed to store renewed credentials in the keyring".into()),
+        }
     }
 
     fn purge_credentials_and_lock(&self, expected: &VaultStorage, generation: u64) {
@@ -2468,20 +2498,6 @@ impl VaultManager {
         let user_key = user_key_guard.as_ref()?;
         let storage_guard = self.storage.read().ok()?;
 
-        let rsa_priv_key = if let Some(ref enc_priv) = storage_guard.enc_private_key {
-            if let Ok(enc_priv_str) = EncString::parse(enc_priv) {
-                if let Ok(der_bytes) = enc_priv_str.decrypt(user_key) {
-                    parse_rsa_private_key_der(&der_bytes).ok()
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
         let cipher = storage_guard
             .ciphers
             .iter()
@@ -2495,75 +2511,65 @@ impl VaultManager {
             return None;
         }
 
-        let org_id_opt = cipher.get("organizationId").and_then(|v| v.as_str());
-        let mut base_key = user_key.clone();
-        if let Some(oid) = org_id_opt {
-            if let Some(org) = storage_guard
-                .organizations
-                .iter()
-                .find(|o| o.get("id").and_then(|v| v.as_str()) == Some(oid))
-            {
-                if let Some(org_key_enc) = org.get("key").and_then(|v| v.as_str()) {
-                    if let Ok(enc_str) = EncString::parse(org_key_enc) {
-                        let raw_key = match enc_str.enc_type {
-                            3..=6 => {
-                                if let Some(ref rsa) = rsa_priv_key {
-                                    enc_str.decrypt_rsa(rsa).ok()
-                                } else {
-                                    None
-                                }
-                            }
-                            0..=2 => enc_str.decrypt(user_key).ok(),
-                            _ => None,
-                        };
-                        if let Some(key_bytes) = raw_key {
-                            if let Some(sym_key) =
-                                parse_symmetric_key_from_decrypted_bytes(&key_bytes)
-                            {
-                                base_key = sym_key;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // The target attachment must exist on the cipher; never fall back to
+        // a cipher, organization, or user key for a missing attachment ID.
+        let attachments = cipher.get("attachments").and_then(|v| v.as_array())?;
+        let att = attachments
+            .iter()
+            .find(|a| a.get("id").and_then(|v| v.as_str()) == Some(attachment_id))?;
 
-        let mut cipher_key = base_key.clone();
-        if let Some(enc_key_str) = cipher.get("key").and_then(|v| v.as_str()) {
-            if let Ok(parsed_k) = EncString::parse(enc_key_str) {
-                let raw_k = parsed_k
-                    .decrypt(&base_key)
-                    .or_else(|_| parsed_k.decrypt(user_key));
-                if let Ok(raw_k_bytes) = raw_k {
-                    if let Some(k) = parse_symmetric_key_from_decrypted_bytes(&raw_k_bytes) {
-                        cipher_key = k;
+        let base_key = match cipher.get("organizationId") {
+            Some(v) if !v.is_null() => {
+                let oid = v.as_str().filter(|s| !s.is_empty())?;
+                let org = storage_guard
+                    .organizations
+                    .iter()
+                    .find(|o| o.get("id").and_then(|val| val.as_str()) == Some(oid))?;
+                let org_key_enc = org
+                    .get("key")
+                    .and_then(|val| val.as_str())
+                    .filter(|s| !s.is_empty())?;
+                let enc_str = EncString::parse(org_key_enc).ok()?;
+                let raw_key = match enc_str.enc_type {
+                    3..=6 => {
+                        let enc_priv = storage_guard.enc_private_key.as_deref()?;
+                        let enc_priv_str = EncString::parse(enc_priv).ok()?;
+                        let der_bytes = enc_priv_str.decrypt(user_key).ok()?;
+                        let rsa_priv_key = parse_rsa_private_key_der(&der_bytes).ok()?;
+                        enc_str.decrypt_rsa(&rsa_priv_key).ok()?
                     }
-                }
+                    0..=2 => enc_str.decrypt(user_key).ok()?,
+                    _ => return None,
+                };
+                parse_symmetric_key_from_decrypted_bytes(&raw_key)?
             }
-        }
+            _ => user_key.clone(),
+        };
 
-        if let Some(attachments) = cipher.get("attachments").and_then(|v| v.as_array()) {
-            if let Some(att) = attachments
-                .iter()
-                .find(|a| a.get("id").and_then(|v| v.as_str()) == Some(attachment_id))
-            {
-                if let Some(att_key_enc) = att.get("key").and_then(|v| v.as_str()) {
-                    if let Ok(parsed_k) = EncString::parse(att_key_enc) {
-                        let raw_k = parsed_k
-                            .decrypt(&cipher_key)
-                            .or_else(|_| parsed_k.decrypt(user_key));
-                        if let Ok(raw_k_bytes) = raw_k {
-                            if let Some(k) = parse_symmetric_key_from_decrypted_bytes(&raw_k_bytes)
-                            {
-                                return Some(k);
-                            }
-                        }
-                    }
-                }
+        let cipher_key = match cipher.get("key") {
+            Some(v) if !v.is_null() => {
+                let enc_key_str = v.as_str().filter(|s| !s.is_empty())?;
+                let parsed_k = EncString::parse(enc_key_str).ok()?;
+                let raw_k_bytes = parsed_k.decrypt(&base_key).ok()?;
+                parse_symmetric_key_from_decrypted_bytes(&raw_k_bytes)?
             }
-        }
+            _ => base_key.clone(),
+        };
 
-        Some(cipher_key)
+        match att.get("key") {
+            Some(v) if !v.is_null() => {
+                let att_key_enc = v.as_str().filter(|s| !s.is_empty())?;
+                let parsed_k = EncString::parse(att_key_enc).ok()?;
+                let raw_k_bytes = parsed_k
+                    .decrypt(&cipher_key)
+                    .or_else(|_| parsed_k.decrypt(&base_key))
+                    .ok()?;
+                parse_symmetric_key_from_decrypted_bytes(&raw_k_bytes)
+            }
+            // Genuine legacy Bitwarden attachments without a per-attachment key
+            // are encrypted directly under the item/organization/user key.
+            _ => Some(cipher_key),
+        }
     }
 
     pub fn get_user_key(&self) -> Option<SymmetricCryptoKey> {
@@ -2657,6 +2663,21 @@ impl VaultManager {
             _ => self.renew_for_account(&account, context, session.generation)?,
         };
 
+        let pre_import_cipher_ids: std::collections::HashSet<String> =
+            if plan.existing_folder_moves.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                let storage = self
+                    .storage
+                    .read()
+                    .map_err(|_| "Vault storage lock poisoned.".to_string())?;
+                storage
+                    .ciphers
+                    .iter()
+                    .filter_map(|c| c.get("id").and_then(|v| v.as_str()).map(String::from))
+                    .collect()
+            };
+
         let mut renewed_after_rejection = false;
         loop {
             match client.import_ciphers(&token, &plan.request_payload) {
@@ -2685,6 +2706,91 @@ impl VaultManager {
         // Immediately trigger Vault sync to reconcile local encrypted storage and in-memory index.
         self.sync_with_client(context)
             .map_err(|e| format!("Import succeeded on server, but post-import sync failed: {e}"))?;
+
+        // Bitwarden / Vaultwarden's POST /api/ciphers/import ignores ciphers[i].folderId and only
+        // links newly created folders via folderRelationships. For ciphers targeting pre-existing
+        // folders, match the newly synced ciphers by their unique freshly-encrypted `name`
+        // ciphertext and issue PUT /api/ciphers/move per target folder.
+        if !plan.existing_folder_moves.is_empty() {
+            let expected_moves = plan.existing_folder_moves.len();
+            let mut enc_name_to_folder: std::collections::HashMap<&str, &str> =
+                std::collections::HashMap::with_capacity(expected_moves);
+            for (enc_name, folder_id) in &plan.existing_folder_moves {
+                enc_name_to_folder.insert(enc_name.as_str(), folder_id.as_str());
+            }
+
+            let mut moves_by_folder: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            let mut matched_count = 0usize;
+            {
+                let storage = self
+                    .storage
+                    .read()
+                    .map_err(|_| "Vault storage lock poisoned.".to_string())?;
+                for cipher in &storage.ciphers {
+                    let Some(cid) = cipher.get("id").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if pre_import_cipher_ids.contains(cid) {
+                        continue;
+                    }
+                    let Some(enc_name) = cipher.get("name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if let Some(target_folder_id) = enc_name_to_folder.remove(enc_name) {
+                        moves_by_folder
+                            .entry(target_folder_id.to_string())
+                            .or_default()
+                            .push(cid.to_string());
+                        matched_count += 1;
+                    }
+                }
+            }
+
+            if matched_count != expected_moves {
+                return Err(format!(
+                    "Import succeeded on server, but only {matched_count} of {expected_moves} imported item(s) could be matched after sync for existing-folder assignment."
+                ));
+            }
+
+            const MOVE_BATCH_SIZE: usize = 500;
+            for (folder_id, cipher_ids) in moves_by_folder {
+                for chunk in cipher_ids.chunks(MOVE_BATCH_SIZE) {
+                    let mut move_renewed = false;
+                    loop {
+                        match client.move_ciphers(&token, chunk, Some(&folder_id)) {
+                            Ok(()) => break,
+                            Err(crate::api::ApiError::HttpStatus(status, _))
+                                if !move_renewed
+                                    && (status == reqwest::StatusCode::UNAUTHORIZED
+                                        || status == reqwest::StatusCode::FORBIDDEN) =>
+                            {
+                                move_renewed = true;
+                                token =
+                                    self.renew_for_account(&account, context, session.generation)?;
+                            }
+                            Err(crate::api::ApiError::HttpStatus(status, err_body)) => {
+                                return Err(format!(
+                                    "Import succeeded on server, but moving imported items into existing folder '{folder_id}' failed (HTTP {status}): {err_body}"
+                                ));
+                            }
+                            Err(err) => {
+                                return Err(format!(
+                                    "Import succeeded on server, but moving imported items into existing folder '{folder_id}' failed: {err:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Re-sync so local encrypted storage and in-memory index reflect the moved folderIds.
+            self.sync_with_client(context).map_err(|e| {
+                format!(
+                    "Import and folder assignment succeeded on server, but final sync failed: {e}"
+                )
+            })?;
+        }
 
         Ok(plan.to_summary(false))
     }
@@ -3417,6 +3523,7 @@ impl VaultManager {
                 view_password,
                 can_delete,
                 can_restore,
+                reprompt: Some(extract_cipher_reprompt(raw)),
                 login: if item_type == 1 {
                     raw.get("login").cloned().map(|mut login| {
                         if hide_passwords {
@@ -5283,5 +5390,187 @@ esac
         assert!(!fp.sensitive);
         let privk = resolve_vault_get_field(&ssh, "private_key").unwrap();
         assert!(privk.sensitive);
+    }
+
+    #[test]
+    fn test_resolve_attachment_key_fails_closed_on_missing_or_malformed_keys() {
+        let make_key = |a: u8, b: u8| SymmetricCryptoKey {
+            enc_key: crate::locked::LockedKey32::from_array([a; 32]),
+            mac_key: Some(crate::locked::LockedKey32::from_array([b; 32])),
+        };
+        let user_key = make_key(0x11, 0x22);
+        let org_key = make_key(0x33, 0x44);
+        let cipher_key = make_key(0x55, 0x66);
+        let att_key = make_key(0x77, 0x88);
+
+        let wrap_key = |inner: &SymmetricCryptoKey, wrapping: &SymmetricCryptoKey| -> String {
+            let mut raw = Vec::with_capacity(64);
+            raw.extend_from_slice(&inner.enc_key);
+            raw.extend_from_slice(inner.mac_key.as_ref().unwrap());
+            wrapping.encrypt(&raw).unwrap()
+        };
+
+        let org_key_enc = wrap_key(&org_key, &user_key);
+        let personal_cipher_key_enc = wrap_key(&cipher_key, &user_key);
+        let att_key_under_cipher_enc = wrap_key(&att_key, &cipher_key);
+        let att_key_under_user_enc = wrap_key(&att_key, &user_key);
+        let wrong_key = make_key(0x99, 0xAA);
+        let undecryptable_enc = wrap_key(&att_key, &wrong_key);
+
+        let vault = VaultManager::new("", None, Some(KeyringManager::new("mock")));
+        {
+            let mut storage = vault.storage.write().unwrap();
+            storage.organizations = vec![
+                json!({ "id": "org-valid", "key": org_key_enc }),
+                json!({ "id": "org-bad-key", "key": undecryptable_enc }),
+            ];
+            storage.ciphers = vec![
+                // Personal item without per-item key
+                json!({
+                    "id": "personal-unkeyed",
+                    "attachments": [
+                        { "id": "att-valid", "key": att_key_under_user_enc },
+                        { "id": "att-legacy" },
+                        { "id": "att-legacy-null", "key": null },
+                        { "id": "att-empty-key", "key": "" },
+                        { "id": "att-malformed", "key": "not-an-enc-string" },
+                        { "id": "att-undecryptable", "key": undecryptable_enc }
+                    ]
+                }),
+                // Personal item with per-item key
+                json!({
+                    "id": "personal-keyed",
+                    "key": personal_cipher_key_enc,
+                    "attachments": [
+                        { "id": "att-valid", "key": att_key_under_cipher_enc },
+                        { "id": "att-legacy" }
+                    ]
+                }),
+                // Personal item with corrupted per-item key
+                json!({
+                    "id": "personal-bad-cipher-key",
+                    "key": undecryptable_enc,
+                    "attachments": [
+                        { "id": "att-legacy" }
+                    ]
+                }),
+                // Org item without per-item key
+                json!({
+                    "id": "org-unkeyed",
+                    "organizationId": "org-valid",
+                    "attachments": [
+                        { "id": "att-legacy" }
+                    ]
+                }),
+                // Org item whose org key cannot be decrypted
+                json!({
+                    "id": "org-broken",
+                    "organizationId": "org-bad-key",
+                    "attachments": [
+                        { "id": "att-legacy" }
+                    ]
+                }),
+                // Org item whose organization is missing
+                json!({
+                    "id": "org-missing",
+                    "organizationId": "org-does-not-exist",
+                    "attachments": [
+                        { "id": "att-legacy" }
+                    ]
+                }),
+                // Soft-deleted item
+                json!({
+                    "id": "trashed-item",
+                    "deletedDate": "2026-12-01T00:00:00Z",
+                    "attachments": [
+                        { "id": "att-legacy" }
+                    ]
+                }),
+            ];
+        }
+        *vault.user_key.write().unwrap() = Some(user_key.clone());
+        *vault.is_unlocked.write().unwrap() = true;
+
+        // Missing attachment IDs must never return user_key, org_key, or cipher_key (issue #51)
+        assert!(vault
+            .resolve_attachment_key("personal-unkeyed", "does-not-exist")
+            .is_none());
+        assert!(vault
+            .resolve_attachment_key("personal-keyed", "does-not-exist")
+            .is_none());
+        assert!(vault
+            .resolve_attachment_key("org-unkeyed", "does-not-exist")
+            .is_none());
+
+        // Malformed, empty, or undecryptable att.key must fail closed
+        assert!(vault
+            .resolve_attachment_key("personal-unkeyed", "att-empty-key")
+            .is_none());
+        assert!(vault
+            .resolve_attachment_key("personal-unkeyed", "att-malformed")
+            .is_none());
+        assert!(vault
+            .resolve_attachment_key("personal-unkeyed", "att-undecryptable")
+            .is_none());
+
+        // Unresolvable org key or per-item cipher.key must fail closed (never fall back to user_key)
+        assert!(vault
+            .resolve_attachment_key("personal-bad-cipher-key", "att-legacy")
+            .is_none());
+        assert!(vault
+            .resolve_attachment_key("org-broken", "att-legacy")
+            .is_none());
+        assert!(vault
+            .resolve_attachment_key("org-missing", "att-legacy")
+            .is_none());
+
+        // Soft-deleted cipher must fail closed
+        assert!(vault
+            .resolve_attachment_key("trashed-item", "att-legacy")
+            .is_none());
+
+        // Valid per-attachment keys resolve to the exact attachment key
+        let resolved_personal = vault
+            .resolve_attachment_key("personal-unkeyed", "att-valid")
+            .expect("valid personal attachment key");
+        assert_eq!(resolved_personal.enc_key, att_key.enc_key);
+        assert_eq!(resolved_personal.mac_key, att_key.mac_key);
+
+        let resolved_keyed = vault
+            .resolve_attachment_key("personal-keyed", "att-valid")
+            .expect("valid keyed cipher attachment key");
+        assert_eq!(resolved_keyed.enc_key, att_key.enc_key);
+        assert_eq!(resolved_keyed.mac_key, att_key.mac_key);
+
+        // Legitimate legacy attachments (att.key omitted or null) resolve to the item/org/user key
+        let legacy_personal = vault
+            .resolve_attachment_key("personal-unkeyed", "att-legacy")
+            .expect("legacy personal attachment");
+        assert_eq!(legacy_personal.enc_key, user_key.enc_key);
+        let legacy_personal_null = vault
+            .resolve_attachment_key("personal-unkeyed", "att-legacy-null")
+            .expect("legacy null-key personal attachment");
+        assert_eq!(legacy_personal_null.enc_key, user_key.enc_key);
+
+        let legacy_keyed = vault
+            .resolve_attachment_key("personal-keyed", "att-legacy")
+            .expect("legacy keyed cipher attachment");
+        assert_eq!(legacy_keyed.enc_key, cipher_key.enc_key);
+
+        let legacy_org = vault
+            .resolve_attachment_key("org-unkeyed", "att-legacy")
+            .expect("legacy org attachment");
+        assert_eq!(legacy_org.enc_key, org_key.enc_key);
+
+        // Missing cipher ID must fail closed
+        assert!(vault
+            .resolve_attachment_key("does-not-exist", "att-valid")
+            .is_none());
+
+        // Locked vault must fail closed even for a valid attachment
+        *vault.is_unlocked.write().unwrap() = false;
+        assert!(vault
+            .resolve_attachment_key("personal-unkeyed", "att-valid")
+            .is_none());
     }
 }

@@ -1,17 +1,69 @@
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::crypto::{Engine, BASE64};
+/// Maximum allowed length (in bytes) of a single line-delimited JSON request
+/// received on the daemon Unix socket. Matches `MAX_SYNC_BODY_SIZE` (64 MiB),
+/// leaving headroom above `MAX_IMPORT_FILE_BYTES` (50 MiB) for JSON escaping
+/// while bounding allocation from a hostile or buggy local peer.
+pub(crate) const MAX_DAEMON_REQUEST_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug)]
+enum BoundedLine {
+    Ok(zeroize::Zeroizing<String>),
+    TooLarge,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: u64) -> std::io::Result<BoundedLine> {
+    let mut raw = zeroize::Zeroizing::new(Vec::new());
+    let n = reader
+        .take(max_bytes.saturating_add(1))
+        .read_until(b'\n', &mut raw)?;
+    if n as u64 > max_bytes {
+        return Ok(BoundedLine::TooLarge);
+    }
+    let text = String::from_utf8(std::mem::take(&mut *raw))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(BoundedLine::Ok(zeroize::Zeroizing::new(text)))
+}
 
 use super::protocol::{
     get_socket_path, CURRENT_PROTOCOL_VERSION, CURRENT_SCHEMA_VERSION, DAEMON_CAPABILITIES,
 };
 use super::server::{get_peer_pid, verify_peer_credentials};
 use super::state::{should_touch_activity, DaemonState};
+
+fn parse_expected_lock_generation(req: &Value) -> Option<u64> {
+    req.get("expected_lock_generation").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+    })
+}
+
+/// Fail closed only for successful plaintext responses. An error envelope carries
+/// no plaintext, so keep the engine's original diagnostic instead of masking it.
+pub(crate) fn write_plaintext_response(
+    stream: &mut dyn Write,
+    response: &Value,
+    session_changed: bool,
+) {
+    if session_changed && response.get("ok").and_then(Value::as_bool) == Some(true) {
+        let _ = writeln!(
+            stream,
+            "{}",
+            json!({
+                "ok": false,
+                "error": "Vault session changed.",
+                "protocol_version": CURRENT_PROTOCOL_VERSION
+            })
+        );
+    } else {
+        let _ = writeln!(stream, "{}", response);
+    }
+}
 
 pub fn handle_client(stream: UnixStream, state: Arc<DaemonState>) -> std::io::Result<()> {
     let peer_pid = get_peer_pid(&stream).ok();
@@ -35,8 +87,26 @@ pub fn handle_client_with_peer(
     }
 
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = zeroize::Zeroizing::new(String::new());
-    reader.read_line(&mut line)?;
+    let line = match read_bounded_line(&mut reader, MAX_DAEMON_REQUEST_BYTES)? {
+        BoundedLine::Ok(line) => line,
+        BoundedLine::TooLarge => {
+            crate::log_error!(
+                "omawarden:daemon",
+                "Client request rejected: payload exceeds {} bytes limit",
+                MAX_DAEMON_REQUEST_BYTES
+            );
+            let err = json!({
+                "ok": false,
+                "error": format!(
+                    "Request exceeds maximum allowed size of {} bytes.",
+                    MAX_DAEMON_REQUEST_BYTES
+                ),
+                "protocol_version": CURRENT_PROTOCOL_VERSION
+            });
+            let _ = writeln!(stream, "{}", err);
+            return Ok(());
+        }
+    };
 
     if line.trim().is_empty() {
         return Ok(());
@@ -72,7 +142,7 @@ pub fn handle_client_with_peer(
             | "vault_export"
             | "vault_import"
             | "get_ssh_key"
-            | "get_attachment_key"
+            | "attachment_download"
             | "folder_list"
             | "org_list"
     ) || (action == "totp"
@@ -225,13 +295,10 @@ pub fn handle_client_with_peer(
     }
     if matches!(
         action,
-        "get_attachment_key" | "attachment_upload" | "attachment_delete"
-    ) && req.get("expected_lock_generation").is_some_and(|expected| {
-        let parsed = expected
-            .as_u64()
-            .or_else(|| expected.as_str().and_then(|s| s.parse::<u64>().ok()));
-        session.is_none_or(|s| parsed != Some(s.generation))
-    }) {
+        "attachment_download" | "attachment_upload" | "attachment_delete"
+    ) && req.get("expected_lock_generation").is_some()
+        && session.is_none_or(|s| parse_expected_lock_generation(&req) != Some(s.generation))
+    {
         return writeln!(
             stream,
             "{}",
@@ -732,28 +799,29 @@ pub fn handle_client_with_peer(
                 json!({ "ok": false, "error": format!("SSH key item '{}' not found", query) })
             }
         }
-        "get_attachment_key" => {
-            let item_id = req.get("item_id").and_then(|v| v.as_str()).unwrap_or("");
-            let attachment_id = req
-                .get("attachment_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if let Some(key) = state
-                .vault_mgr
-                .resolve_attachment_key(item_id, attachment_id)
-            {
-                let mut raw = Vec::new();
-                raw.extend_from_slice(&key.enc_key);
-                if let Some(mac_k) = key.mac_key {
-                    raw.extend_from_slice(&mac_k);
-                }
+        "attachment_download" => {
+            let download_req = crate::attachment::AttachmentDownloadRequest {
+                item_id: req.get("item_id").and_then(Value::as_str).unwrap_or(""),
+                attachment_id: req
+                    .get("attachment_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                filename: req.get("filename").and_then(Value::as_str).unwrap_or(""),
+                output_dir: req.get("output_dir").and_then(Value::as_str),
+                preview: req.get("preview").and_then(Value::as_bool).unwrap_or(false),
+                expected_lock_generation: parse_expected_lock_generation(&req),
+            };
+            let res = crate::attachment::download_attachment_in_daemon(
+                &state.vault_mgr,
+                &download_req,
+                None,
+            );
+            serde_json::to_value(res).unwrap_or_else(|e| {
                 json!({
-                    "ok": true,
-                    "key_b64": BASE64.encode(&raw)
+                    "ok": false,
+                    "error": format!("Failed to serialize attachment response: {e}")
                 })
-            } else {
-                json!({ "ok": false, "error": "Unable to resolve attachment key (vault locked or missing item)" })
-            }
+            })
         }
         "attachment_upload" => {
             let item_id = req.get("item_id").and_then(Value::as_str).unwrap_or("");
@@ -972,23 +1040,11 @@ pub fn handle_client_with_peer(
             .or_insert_with(|| json!(CURRENT_PROTOCOL_VERSION));
     }
 
-    if reads_plaintext
+    let session_changed = reads_plaintext
         && state.vault_mgr.cache_session().ok().is_none_or(|now| {
             !now.unlocked || session.is_none_or(|then| now.generation != then.generation)
-        })
-    {
-        let _ = writeln!(
-            stream,
-            "{}",
-            json!({
-                "ok": false,
-                "error": "Vault session changed.",
-                "protocol_version": CURRENT_PROTOCOL_VERSION
-            })
-        );
-    } else {
-        let _ = writeln!(stream, "{}", response);
-    }
+        });
+    write_plaintext_response(&mut stream, &response, session_changed);
 
     // `vault_export` copies the serialized export into the response envelope. The
     // engine's original buffer is `Zeroizing`, so wipe this copy too instead of
@@ -998,4 +1054,58 @@ pub fn handle_client_with_peer(
         content.zeroize();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_bounded_line_accepts_within_and_at_limit() {
+        let mut reader = BufReader::new(Cursor::new(b"{\"action\":\"ping\"}\n"));
+        match read_bounded_line(&mut reader, 64).unwrap() {
+            BoundedLine::Ok(line) => assert_eq!(line.as_str(), "{\"action\":\"ping\"}\n"),
+            BoundedLine::TooLarge => panic!("expected Ok"),
+        }
+
+        let exact = "a".repeat(16);
+        let mut exact_reader = BufReader::new(Cursor::new(exact.as_bytes()));
+        match read_bounded_line(&mut exact_reader, 16).unwrap() {
+            BoundedLine::Ok(line) => assert_eq!(line.as_str(), exact),
+            BoundedLine::TooLarge => panic!("expected Ok at exact limit"),
+        }
+    }
+
+    #[test]
+    fn read_bounded_line_rejects_oversized_and_utf8_split() {
+        let oversized = format!("{}\n", "x".repeat(32));
+        let mut reader = BufReader::new(Cursor::new(oversized.as_bytes()));
+        assert!(matches!(
+            read_bounded_line(&mut reader, 16).unwrap(),
+            BoundedLine::TooLarge
+        ));
+
+        // Multi-byte UTF-8 split across the cap boundary must still report TooLarge
+        // rather than InvalidData.
+        let multibyte = "é".repeat(20);
+        let mut mb_reader = BufReader::new(Cursor::new(multibyte.as_bytes()));
+        assert!(matches!(
+            read_bounded_line(&mut mb_reader, 15).unwrap(),
+            BoundedLine::TooLarge
+        ));
+    }
+
+    #[test]
+    fn read_bounded_line_preserves_remaining_stream_for_followup_reads() {
+        let payload = b"first-line\nsecond-line\n";
+        let mut reader = BufReader::new(Cursor::new(payload));
+        match read_bounded_line(&mut reader, 64).unwrap() {
+            BoundedLine::Ok(line) => assert_eq!(line.as_str(), "first-line\n"),
+            BoundedLine::TooLarge => panic!("expected Ok"),
+        }
+        let mut followup = String::new();
+        reader.read_line(&mut followup).unwrap();
+        assert_eq!(followup, "second-line\n");
+    }
 }
