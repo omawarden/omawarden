@@ -30,13 +30,18 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: u64) -> std::io::Res
     Ok(BoundedLine::Ok(zeroize::Zeroizing::new(text)))
 }
 
-use crate::crypto::{Engine, BASE64};
-
 use super::protocol::{
     get_socket_path, CURRENT_PROTOCOL_VERSION, CURRENT_SCHEMA_VERSION, DAEMON_CAPABILITIES,
 };
 use super::server::{get_peer_pid, verify_peer_credentials};
 use super::state::{should_touch_activity, DaemonState};
+
+fn parse_expected_lock_generation(req: &Value) -> Option<u64> {
+    req.get("expected_lock_generation").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+    })
+}
 
 /// Fail closed only for successful plaintext responses. An error envelope carries
 /// no plaintext, so keep the engine's original diagnostic instead of masking it.
@@ -137,7 +142,7 @@ pub fn handle_client_with_peer(
             | "vault_export"
             | "vault_import"
             | "get_ssh_key"
-            | "get_attachment_key"
+            | "attachment_download"
             | "folder_list"
             | "org_list"
     ) || (action == "totp"
@@ -290,13 +295,10 @@ pub fn handle_client_with_peer(
     }
     if matches!(
         action,
-        "get_attachment_key" | "attachment_upload" | "attachment_delete"
-    ) && req.get("expected_lock_generation").is_some_and(|expected| {
-        let parsed = expected
-            .as_u64()
-            .or_else(|| expected.as_str().and_then(|s| s.parse::<u64>().ok()));
-        session.is_none_or(|s| parsed != Some(s.generation))
-    }) {
+        "attachment_download" | "attachment_upload" | "attachment_delete"
+    ) && req.get("expected_lock_generation").is_some()
+        && session.is_none_or(|s| parse_expected_lock_generation(&req) != Some(s.generation))
+    {
         return writeln!(
             stream,
             "{}",
@@ -797,28 +799,29 @@ pub fn handle_client_with_peer(
                 json!({ "ok": false, "error": format!("SSH key item '{}' not found", query) })
             }
         }
-        "get_attachment_key" => {
-            let item_id = req.get("item_id").and_then(|v| v.as_str()).unwrap_or("");
-            let attachment_id = req
-                .get("attachment_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if let Some(key) = state
-                .vault_mgr
-                .resolve_attachment_key(item_id, attachment_id)
-            {
-                let mut raw = Vec::new();
-                raw.extend_from_slice(&key.enc_key);
-                if let Some(mac_k) = key.mac_key {
-                    raw.extend_from_slice(&mac_k);
-                }
+        "attachment_download" => {
+            let download_req = crate::attachment::AttachmentDownloadRequest {
+                item_id: req.get("item_id").and_then(Value::as_str).unwrap_or(""),
+                attachment_id: req
+                    .get("attachment_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                filename: req.get("filename").and_then(Value::as_str).unwrap_or(""),
+                output_dir: req.get("output_dir").and_then(Value::as_str),
+                preview: req.get("preview").and_then(Value::as_bool).unwrap_or(false),
+                expected_lock_generation: parse_expected_lock_generation(&req),
+            };
+            let res = crate::attachment::download_attachment_in_daemon(
+                &state.vault_mgr,
+                &download_req,
+                None,
+            );
+            serde_json::to_value(res).unwrap_or_else(|e| {
                 json!({
-                    "ok": true,
-                    "key_b64": BASE64.encode(&raw)
+                    "ok": false,
+                    "error": format!("Failed to serialize attachment response: {e}")
                 })
-            } else {
-                json!({ "ok": false, "error": "Unable to resolve attachment key (vault locked or missing item)" })
-            }
+            })
         }
         "attachment_upload" => {
             let item_id = req.get("item_id").and_then(Value::as_str).unwrap_or("");

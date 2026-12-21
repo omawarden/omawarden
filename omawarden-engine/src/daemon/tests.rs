@@ -144,7 +144,7 @@ fn test_should_touch_activity_classification() {
         "vault_export",
         "vault_import",
         "get_ssh_key",
-        "get_attachment_key",
+        "attachment_download",
         "attachment_upload",
         "attachment_delete",
         "copy",
@@ -1698,7 +1698,7 @@ fn test_privileged_actions_require_unlocked_vault() {
         json!({ "action": "search", "query": "test" }),
         json!({ "action": "get_item", "query": "test" }),
         json!({ "action": "get_ssh_key", "query": "test" }),
-        json!({ "action": "get_attachment_key", "item_id": "i", "attachment_id": "a" }),
+        json!({ "action": "attachment_download", "item_id": "i", "attachment_id": "a", "filename": "f.txt" }),
         json!({ "action": "attachment_upload", "item_id": "i", "file_path": "/tmp/nonexistent" }),
         json!({ "action": "attachment_delete", "item_id": "i", "attachment_id": "a" }),
         json!({ "action": "sync" }),
@@ -1728,6 +1728,100 @@ fn test_privileged_actions_require_unlocked_vault() {
 
     let search_res = send_req(json!({ "action": "search", "query": "test" }));
     assert!(search_res.is_array(), "Search should succeed when unlocked");
+
+    // 4. Legacy get_attachment_key IPC action must be permanently removed (no raw key export)
+    let legacy_key_res =
+        send_req(json!({ "action": "get_attachment_key", "item_id": "i", "attachment_id": "a" }));
+    assert_eq!(
+        legacy_key_res.get("ok").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert!(
+        legacy_key_res.get("key_b64").is_none(),
+        "Daemon must never export raw keys over IPC"
+    );
+}
+
+#[test]
+fn test_attachment_download_capability_and_generation_guard() {
+    let _env = crate::test_support::TestEnv::isolated();
+    assert_eq!(CURRENT_SCHEMA_VERSION, 3);
+    assert_eq!(CAPABILITY_ATTACHMENT_DOWNLOAD, "attachment_download");
+    assert!(DAEMON_CAPABILITIES.contains(&CAPABILITY_ATTACHMENT_DOWNLOAD));
+
+    let dir = tempdir().unwrap();
+    let storage_mgr = StorageManager::new(dir.path().join("daemon_data.json"));
+    let state = Arc::new(DaemonState::new(storage_mgr, 15));
+
+    let send_req = |req: Value| -> Value {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let st = state.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = handle_client(server, st);
+        });
+        let payload = format!("{}\n", req);
+        client.write_all(payload.as_bytes()).unwrap();
+        client.flush().unwrap();
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        handle.join().unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let ping = send_req(json!({ "action": "ping" }));
+    assert!(
+        ping_has_capability(&ping, CAPABILITY_ATTACHMENT_DOWNLOAD),
+        "ping.capabilities must advertise 'attachment_download': {ping}"
+    );
+
+    // Verify locked attachment_download is rejected without refreshing idle activity
+    let stale_time = Instant::now() - Duration::from_secs(600);
+    *state.last_activity.lock().unwrap() = stale_time;
+    let locked_resp = send_req(json!({
+        "action": "attachment_download",
+        "item_id": "item-1",
+        "attachment_id": "att-1",
+        "filename": "file.txt"
+    }));
+    assert_eq!(locked_resp["ok"], false);
+    assert!(
+        locked_resp["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("locked"),
+        "Locked attachment_download must fail closed: {locked_resp}"
+    );
+    assert_eq!(
+        *state.last_activity.lock().unwrap(),
+        stale_time,
+        "Rejected locked attachment_download must not refresh idle activity"
+    );
+
+    // Unlock and verify mismatched expected_lock_generation is rejected without refreshing idle activity
+    *state.vault_mgr.is_unlocked.write().unwrap() = true;
+    *state.last_activity.lock().unwrap() = stale_time;
+
+    let mismatch = send_req(json!({
+        "action": "attachment_download",
+        "item_id": "item-1",
+        "attachment_id": "att-1",
+        "filename": "file.txt",
+        "expected_lock_generation": 999999u64
+    }));
+    assert_eq!(mismatch["ok"], false);
+    assert!(
+        mismatch["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Vault session changed"),
+        "Unexpected error: {mismatch}"
+    );
+    assert_eq!(
+        *state.last_activity.lock().unwrap(),
+        stale_time,
+        "Rejected generation-mismatched attachment_download must not refresh idle activity"
+    );
 }
 
 #[test]
