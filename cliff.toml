@@ -44,6 +44,7 @@ commit_parsers = [
   { message = "^chore\\(release\\)", skip = true },
   { message = "^chore\\(pr\\)", skip = true },
   { message = "^chore\\(pull\\)", skip = true },
+  { message = "^chore(\\([^)]*\\))?:\\s*[Ss]ync main back to develop", skip = true },
   { message = "^test", skip = true },
   { message = "^ci", skip = true },
   { message = "^.*\\(ci\\)", skip = true },
