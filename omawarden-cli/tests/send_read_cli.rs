@@ -401,10 +401,10 @@ impl TestSendEnv {
 #[cfg(unix)]
 fn run_cli_in_pty(env: &TestSendEnv, args: &[&str]) -> (std::process::ExitStatus, String, String) {
     use std::ffi::CStr;
-    use std::os::fd::FromRawFd;
+    use std::os::fd::{FromRawFd, IntoRawFd};
 
     let dir = env.temp.path();
-    let (mut master_file, slave_file) = unsafe {
+    let (master_file, slave_file) = unsafe {
         let master_fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
         assert!(master_fd >= 0, "posix_openpt failed");
         assert_eq!(libc::grantpt(master_fd), 0, "grantpt failed");
@@ -435,37 +435,31 @@ fn run_cli_in_pty(env: &TestSendEnv, args: &[&str]) -> (std::process::ExitStatus
         .spawn()
         .unwrap();
 
-    let status = child.wait().unwrap();
+    // Drain PTY master concurrently (macOS PTY drops unread bytes when slave closes).
+    let master_fd_raw = master_file.into_raw_fd();
+    let reader_handle = thread::spawn(move || {
+        let mut f = unsafe { fs::File::from_raw_fd(master_fd_raw) };
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match f.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).replace("\r\n", "\n")
+    });
+
     let mut stderr = String::new();
     if let Some(mut err_pipe) = child.stderr.take() {
         let _ = err_pipe.read_to_string(&mut stderr);
     }
+    let status = child.wait().unwrap();
+    let stdout = reader_handle.join().unwrap();
 
-    // Set master non-blocking to drain buffered PTY stdout cleanly without hanging
-    unsafe {
-        let flags = libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&master_file), libc::F_GETFL);
-        libc::fcntl(
-            std::os::fd::AsRawFd::as_raw_fd(&master_file),
-            libc::F_SETFL,
-            flags | libc::O_NONBLOCK,
-        );
-    }
-    let mut stdout_bytes = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match master_file.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => stdout_bytes.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(_) => break,
-        }
-    }
-
-    (
-        status,
-        String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr,
-    )
+    (status, stdout, stderr)
 }
 
 #[test]
