@@ -16,6 +16,8 @@ use crate::storage::VaultStorage;
 use crate::vault::VaultManager;
 use crate::vault_cache::{CacheSession, IndexUpdate};
 
+/// Bitwarden Send type constant for Text Send (`type = 0`).
+pub const SEND_TYPE_TEXT: u32 = 0;
 /// Bitwarden's maximum allowed Send deletion window (31 days).
 pub const MAX_SEND_DELETION_DAYS: i64 = 31;
 /// Default Send deletion window when omitted (7 days).
@@ -24,24 +26,30 @@ pub const DEFAULT_SEND_DELETION_DAYS: i64 = 7;
 /// Parses a human duration shorthand (`<positive_int><m|h|d>`, e.g. `30m`, `24h`, `7d`).
 pub fn parse_duration_shorthand(raw: &str) -> Result<Duration, String> {
     let trimmed = raw.trim();
-    if trimmed.len() < 2 {
+    let Some(unit_char) = trimmed.chars().next_back() else {
+        return Err(format!(
+            "Invalid duration '{trimmed}'. Use <number><m|h|d> (e.g. 30m, 24h, 7d)."
+        ));
+    };
+    let split_idx = trimmed.len() - unit_char.len_utf8();
+    if split_idx == 0 {
         return Err(format!(
             "Invalid duration '{trimmed}'. Use <number><m|h|d> (e.g. 30m, 24h, 7d)."
         ));
     }
-    let (num_part, unit_part) = trimmed.split_at(trimmed.len() - 1);
+    let num_part = &trimmed[..split_idx];
     let value: i64 = num_part.parse().map_err(|_| {
         format!("Invalid duration '{trimmed}'. Use <number><m|h|d> (e.g. 30m, 24h, 7d).")
     })?;
     if value <= 0 {
         return Err(format!("Duration '{trimmed}' must be greater than zero."));
     }
-    match unit_part {
-        "m" | "M" => Duration::try_minutes(value)
+    match unit_char {
+        'm' | 'M' => Duration::try_minutes(value)
             .ok_or_else(|| format!("Duration '{trimmed}' is out of range.")),
-        "h" | "H" => Duration::try_hours(value)
+        'h' | 'H' => Duration::try_hours(value)
             .ok_or_else(|| format!("Duration '{trimmed}' is out of range.")),
-        "d" | "D" => Duration::try_days(value)
+        'd' | 'D' => Duration::try_days(value)
             .ok_or_else(|| format!("Duration '{trimmed}' is out of range.")),
         _ => Err(format!(
             "Unsupported duration unit in '{trimmed}'. Use m (minutes), h (hours), or d (days)."
@@ -186,11 +194,15 @@ impl VaultManager {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(|s| Zeroizing::new(s.to_string()));
-        let password = request
-            .get("password")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(|s| Zeroizing::new(s.to_string()));
+        let password = match request.get("password") {
+            Some(Value::String(s)) if s.is_empty() => {
+                return Err(WriteError::Rejected(
+                    "Send access password cannot be empty.".into(),
+                ));
+            }
+            Some(Value::String(s)) => Some(Zeroizing::new(s.clone())),
+            _ => None,
+        };
         let disabled = request
             .get("disabled")
             .and_then(Value::as_bool)
@@ -272,7 +284,7 @@ impl VaultManager {
             };
 
             json!({
-                "type": 0,
+                "type": SEND_TYPE_TEXT,
                 "name": enc_name,
                 "notes": enc_notes,
                 "key": wrapped_key,
@@ -289,37 +301,18 @@ impl VaultManager {
             })
         };
 
-        let client = BitwardenApiClient::for_cipher_write(server, context).map_err(|_| {
-            WriteError::Rejected("Could not initialize the Send HTTP client.".into())
-        })?;
-        let token = self.keyring_mgr.for_storage(&storage).access_token();
-        let renew = || self.renew_for_account(&storage, context, generation);
-        let mut token = match token.filter(|t| !crate::auth::is_jwt_expired(t)) {
-            Some(t) => t,
-            None => renew()?,
-        };
-        let mut renewed_after_rejection = false;
-        let _pending = self
-            .storage_mgr
-            .begin_cipher_write()
-            .map_err(|e| e.to_string())?;
-
-        let raw_send = loop {
-            self.ensure_write_session(&storage, generation, "creating the Send")?;
-            match client.create_send(&token, &payload) {
-                Err(ApiError::HttpStatus(reqwest::StatusCode::UNAUTHORIZED, _))
-                    if !renewed_after_rejection =>
-                {
-                    renewed_after_rejection = true;
-                    token = renew()?;
-                }
-                result => break result?,
-            }
-        };
-        drop(_pending);
+        let raw_send = self.run_send_write_http(
+            &storage,
+            server,
+            generation,
+            context,
+            "creating the Send",
+            |client, token| client.create_send(token, &payload),
+        )?;
 
         let id = raw_send
             .get("id")
+            .or_else(|| raw_send.get("Id"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or(WriteError::Unknown)?;
@@ -397,7 +390,7 @@ impl VaultManager {
             .get("text")
             .and_then(Value::as_str)
             .map(|s| Zeroizing::new(s.to_string()));
-        if new_text.is_some() && existing.send_type != 0 {
+        if new_text.is_some() && existing.send_type != SEND_TYPE_TEXT {
             return Err(WriteError::Rejected(
                 "Cannot edit text content on a File Send.".into(),
             ));
@@ -411,11 +404,16 @@ impl VaultManager {
             .get("notes")
             .and_then(Value::as_str)
             .map(|s| Zeroizing::new(s.to_string()));
-        let new_password = request
-            .get("password")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(|s| Zeroizing::new(s.to_string()));
+        let new_password = match request.get("password") {
+            Some(Value::String(s)) if s.is_empty() => {
+                return Err(WriteError::Rejected(
+                    "Send access password cannot be empty. Use 'omawarden send remove-password' to remove it."
+                        .into(),
+                ));
+            }
+            Some(Value::String(s)) => Some(Zeroizing::new(s.clone())),
+            _ => None,
+        };
         let new_disabled = request.get("disabled").and_then(Value::as_bool);
         let new_hide_email = request.get("hide_email").and_then(Value::as_bool);
         let clear_max_access = request
@@ -551,7 +549,7 @@ impl VaultManager {
                 "hideEmail": final_hide_email,
             });
 
-            if existing.send_type == 0 {
+            if existing.send_type == SEND_TYPE_TEXT {
                 let enc_text = match new_text {
                     Some(t) => send_key
                         .encrypt_string(t.as_str())
@@ -580,34 +578,14 @@ impl VaultManager {
             body
         };
 
-        let client = BitwardenApiClient::for_cipher_write(server, context).map_err(|_| {
-            WriteError::Rejected("Could not initialize the Send HTTP client.".into())
-        })?;
-        let token = self.keyring_mgr.for_storage(&storage).access_token();
-        let renew = || self.renew_for_account(&storage, context, generation);
-        let mut token = match token.filter(|t| !crate::auth::is_jwt_expired(t)) {
-            Some(t) => t,
-            None => renew()?,
-        };
-        let mut renewed_after_rejection = false;
-        let _pending = self
-            .storage_mgr
-            .begin_cipher_write()
-            .map_err(|e| e.to_string())?;
-
-        let raw_send = loop {
-            self.ensure_write_session(&storage, generation, "editing the Send")?;
-            match client.update_send(&token, &existing.id, &payload) {
-                Err(ApiError::HttpStatus(reqwest::StatusCode::UNAUTHORIZED, _))
-                    if !renewed_after_rejection =>
-                {
-                    renewed_after_rejection = true;
-                    token = renew()?;
-                }
-                result => break result?,
-            }
-        };
-        drop(_pending);
+        let raw_send = self.run_send_write_http(
+            &storage,
+            server,
+            generation,
+            context,
+            "editing the Send",
+            |client, token| client.update_send(token, &existing.id, &payload),
+        )?;
 
         let decrypted = self
             .decrypt_send_with_active_key(&storage, generation, &raw_send)
@@ -654,34 +632,14 @@ impl VaultManager {
             SendTargetResolution::NotFound(err) => return Err(WriteError::Rejected(err)),
         };
 
-        let client = BitwardenApiClient::for_cipher_write(server, context).map_err(|_| {
-            WriteError::Rejected("Could not initialize the Send HTTP client.".into())
-        })?;
-        let token = self.keyring_mgr.for_storage(&storage).access_token();
-        let renew = || self.renew_for_account(&storage, context, generation);
-        let mut token = match token.filter(|t| !crate::auth::is_jwt_expired(t)) {
-            Some(t) => t,
-            None => renew()?,
-        };
-        let mut renewed_after_rejection = false;
-        let _pending = self
-            .storage_mgr
-            .begin_cipher_write()
-            .map_err(|e| e.to_string())?;
-
-        let raw_send = loop {
-            self.ensure_write_session(&storage, generation, "removing the Send password")?;
-            match client.remove_send_password(&token, &existing.id) {
-                Err(ApiError::HttpStatus(reqwest::StatusCode::UNAUTHORIZED, _))
-                    if !renewed_after_rejection =>
-                {
-                    renewed_after_rejection = true;
-                    token = renew()?;
-                }
-                result => break result?,
-            }
-        };
-        drop(_pending);
+        let raw_send = self.run_send_write_http(
+            &storage,
+            server,
+            generation,
+            context,
+            "removing the Send password",
+            |client, token| client.remove_send_password(token, &existing.id),
+        )?;
 
         let decrypted = self
             .decrypt_send_with_active_key(&storage, generation, &raw_send)
@@ -727,11 +685,41 @@ impl VaultManager {
             SendTargetResolution::NotFound(err) => return Err(WriteError::Rejected(err)),
         };
 
+        self.run_send_write_http(
+            &storage,
+            server,
+            generation,
+            context,
+            "deleting the Send",
+            |client, token| client.delete_send(token, &existing.id),
+        )?;
+
+        let cached = self.cache_deleted_send(&storage, generation, &existing.id);
+        Ok(json!({
+            "ok": true,
+            "outcome": if cached { "deleted" } else { "deleted_needs_sync" },
+            "id": existing.id,
+            "name": existing.name,
+        }))
+    }
+
+    fn run_send_write_http<T, F>(
+        &self,
+        storage: &VaultStorage,
+        server: &str,
+        generation: u64,
+        context: Option<&ClientContext>,
+        action_desc: &str,
+        mut call: F,
+    ) -> Result<T, WriteError>
+    where
+        F: FnMut(&BitwardenApiClient, &str) -> Result<T, ApiError>,
+    {
         let client = BitwardenApiClient::for_cipher_write(server, context).map_err(|_| {
             WriteError::Rejected("Could not initialize the Send HTTP client.".into())
         })?;
-        let token = self.keyring_mgr.for_storage(&storage).access_token();
-        let renew = || self.renew_for_account(&storage, context, generation);
+        let token = self.keyring_mgr.for_storage(storage).access_token();
+        let renew = || self.renew_for_account(storage, context, generation);
         let mut token = match token.filter(|t| !crate::auth::is_jwt_expired(t)) {
             Some(t) => t,
             None => renew()?,
@@ -743,29 +731,17 @@ impl VaultManager {
             .map_err(|e| e.to_string())?;
 
         loop {
-            self.ensure_write_session(&storage, generation, "deleting the Send")?;
-            match client.delete_send(&token, &existing.id) {
+            self.ensure_write_session(storage, generation, action_desc)?;
+            match call(&client, &token) {
                 Err(ApiError::HttpStatus(reqwest::StatusCode::UNAUTHORIZED, _))
                     if !renewed_after_rejection =>
                 {
                     renewed_after_rejection = true;
                     token = renew()?;
                 }
-                result => {
-                    result?;
-                    break;
-                }
+                result => return Ok(result?),
             }
         }
-        drop(_pending);
-
-        let cached = self.cache_deleted_send(&storage, generation, &existing.id);
-        Ok(json!({
-            "ok": true,
-            "outcome": if cached { "deleted" } else { "deleted_needs_sync" },
-            "id": existing.id,
-            "name": existing.name,
-        }))
     }
 
     fn ensure_write_session(
@@ -892,10 +868,13 @@ mod tests {
 
         // Exceeds 31 days -> fail closed
         assert!(resolve_deletion_date(Some("32d"), None, now).is_err());
-        // Zero / negative / invalid -> fail closed
+        // Zero / negative / invalid / multi-byte UTF-8 -> fail closed without panicking
         assert!(resolve_deletion_date(Some("0d"), None, now).is_err());
         assert!(resolve_deletion_date(Some("-1d"), None, now).is_err());
         assert!(resolve_deletion_date(Some("7w"), None, now).is_err());
+        assert!(resolve_deletion_date(Some("7天"), None, now).is_err());
+        assert!(resolve_deletion_date(Some("1é"), None, now).is_err());
+        assert!(resolve_deletion_date(Some("天"), None, now).is_err());
         // Past RFC 3339 -> fail closed
         assert!(resolve_deletion_date(None, Some("2026-12-23T11:59:59Z"), now).is_err());
         // Both specified -> fail closed

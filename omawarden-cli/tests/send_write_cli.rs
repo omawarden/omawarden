@@ -448,6 +448,17 @@ fn text_send_full_lifecycle_with_in_place_cache_reconciliation() {
     assert_eq!(list_val["sends"].as_array().unwrap().len(), 1);
     assert_eq!(list_val["sends"][0]["name"], "API Key Share");
 
+    let get_after_create = env.cli(
+        &["send", "get", "API Key Share", "--field", "text"],
+        None,
+        &[],
+    );
+    assert!(get_after_create.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&get_after_create.stdout),
+        "sk-live-secret-12345\n"
+    );
+
     // 3. Edit name, text (via --text-file), and disabled while preserving key & password
     let text_file = env.temp.path().join("updated-text.txt");
     fs::write(&text_file, "sk-live-rotated-67890").unwrap();
@@ -483,6 +494,13 @@ fn text_send_full_lifecycle_with_in_place_cache_reconciliation() {
         edit_val["send"]["share_url"].as_str().unwrap(),
         original_url,
         "editing a Send must preserve its share URL"
+    );
+
+    let get_after_edit = env.cli(&["send", "get", "API Key v2", "--field", "text"], None, &[]);
+    assert!(get_after_edit.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&get_after_edit.stdout),
+        "sk-live-rotated-67890\n"
     );
 
     // 4. `remove-password` requires --yes in --json mode, then succeeds with --yes
@@ -529,6 +547,34 @@ fn text_send_full_lifecycle_with_in_place_cache_reconciliation() {
     let list_after = env.cli(&["send", "list", "--json"], None, &[]);
     let list_after_val: Value = serde_json::from_slice(&list_after.stdout).unwrap();
     assert_eq!(list_after_val["sends"].as_array().unwrap().len(), 0);
+
+    // 6. Rule 9: locked daemon directly rejects all 4 Send write actions over IPC
+    let sock = env.temp.path().join("omawarden.sock");
+    assert_eq!(ipc(&sock, json!({ "action": "lock" }))["ok"], true);
+    for (action, payload) in [
+        (
+            "send_create",
+            json!({ "action": "send_create", "name": "Locked", "text": "x" }),
+        ),
+        (
+            "send_edit",
+            json!({ "action": "send_edit", "target": "send-uuid-1", "name": "Locked" }),
+        ),
+        (
+            "send_remove_password",
+            json!({ "action": "send_remove_password", "target": "send-uuid-1" }),
+        ),
+        (
+            "send_delete",
+            json!({ "action": "send_delete", "target": "send-uuid-1" }),
+        ),
+    ] {
+        let resp = ipc(&sock, payload);
+        assert_eq!(
+            resp["ok"], false,
+            "locked daemon must reject {action} directly: {resp}"
+        );
+    }
 }
 
 #[test]

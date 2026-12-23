@@ -169,17 +169,23 @@ pub(crate) enum SendAction {
         password: Option<String>,
         #[arg(
             long,
-            conflicts_with = "text_file",
+            conflicts_with_all = ["text_file", "editor"],
             help = "Read replacement Send text from standard input"
         )]
         stdin: bool,
         #[arg(
             long,
             value_name = "PATH",
-            conflicts_with = "stdin",
+            conflicts_with_all = ["stdin", "editor"],
             help = "Read replacement Send text from a file"
         )]
         text_file: Option<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with_all = ["stdin", "text_file"],
+            help = "Edit replacement Send text in $EDITOR"
+        )]
+        editor: bool,
         #[arg(long, value_parser = parse_cli_bool, help = "Toggle hidden text (true/false)")]
         hidden: Option<bool>,
         #[arg(
@@ -400,13 +406,15 @@ fn read_text_from_file(path: &Path) -> Result<Zeroizing<String>, String> {
 }
 
 fn read_password_from_file(path: &Path) -> Result<Zeroizing<String>, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read password file '{}': {e}", path.display()))?;
-    let trimmed = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
+    let raw = Zeroizing::new(
+        fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read password file '{}': {e}", path.display()))?,
+    );
+    let trimmed = Zeroizing::new(raw.trim_end_matches(&['\r', '\n'][..]).to_string());
     if trimmed.is_empty() {
         return Err(format!("Password file '{}' is empty.", path.display()));
     }
-    Ok(Zeroizing::new(trimmed))
+    Ok(trimmed)
 }
 
 fn read_text_from_editor() -> Result<Zeroizing<String>, String> {
@@ -416,30 +424,45 @@ fn read_text_from_editor() -> Result<Zeroizing<String>, String> {
                 .to_string(),
         );
     }
-    let editor = std::env::var("VISUAL")
+    let editor_raw = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| "vi".to_string());
-    let temp = tempfile::Builder::new()
-        .prefix("omawarden-send-")
-        .suffix(".txt")
-        .tempfile()
-        .map_err(|e| format!("Failed to create temporary editor file: {e}"))?;
+    let mut editor_parts = editor_raw.split_whitespace();
+    let editor_bin = editor_parts
+        .next()
+        .ok_or_else(|| "Configured $EDITOR is empty.".to_string())?;
+    let editor_args: Vec<&str> = editor_parts.collect();
+
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("omawarden-send-").suffix(".txt");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600));
+        builder.permissions(fs::Permissions::from_mode(0o600));
     }
-    let status = Command::new(&editor)
+    let temp = builder
+        .tempfile()
+        .map_err(|e| format!("Failed to create temporary editor file: {e}"))?;
+
+    let status_res = Command::new(editor_bin)
+        .args(&editor_args)
         .arg(temp.path())
-        .status()
-        .map_err(|e| format!("Failed to launch editor '{editor}': {e}"))?;
+        .status();
+    let content_res = fs::read_to_string(temp.path());
+    // Always overwrite temporary file before drop (Rule 5 / Rule 6)
+    let wipe_len = content_res.as_ref().map_or(1, |s| s.len().max(1));
+    let _ = fs::write(temp.path(), vec![0u8; wipe_len]);
+
+    let status = status_res.map_err(|e| format!("Failed to launch editor '{editor_raw}': {e}"))?;
     if !status.success() {
-        return Err(format!("Editor '{editor}' exited unsuccessfully."));
+        return Err(format!("Editor '{editor_raw}' exited unsuccessfully."));
     }
-    let content = fs::read_to_string(temp.path())
-        .map_err(|e| format!("Failed to read edited Send text: {e}"))?;
-    let _ = fs::write(temp.path(), vec![0u8; content.len().max(1)]);
-    Ok(Zeroizing::new(content))
+    let content =
+        Zeroizing::new(content_res.map_err(|e| format!("Failed to read edited Send text: {e}"))?);
+    if content.trim().is_empty() {
+        return Err("Send text content from $EDITOR is empty. Aborted.".to_string());
+    }
+    Ok(content)
 }
 
 fn resolve_optional_password(
@@ -1001,9 +1024,14 @@ pub(crate) fn run(action: SendAction, cfg: &Config) -> ExitCode {
                         }))
                         .unwrap()
                     );
-                } else {
+                } else if effective_timeout > 0 {
                     println!(
                         "Created Send '{}' ({}). Share URL copied to clipboard (auto-clears in {effective_timeout}s).",
+                        send.name, send.id
+                    );
+                } else {
+                    println!(
+                        "Created Send '{}' ({}). Share URL copied to clipboard.",
                         send.name, send.id
                     );
                 }
@@ -1032,6 +1060,7 @@ pub(crate) fn run(action: SendAction, cfg: &Config) -> ExitCode {
             password,
             stdin,
             text_file,
+            editor,
             hidden,
             notes,
             notes_stdin,
@@ -1064,6 +1093,7 @@ pub(crate) fn run(action: SendAction, cfg: &Config) -> ExitCode {
             let has_mutation = name.is_some()
                 || stdin
                 || text_file.is_some()
+                || editor
                 || hidden.is_some()
                 || notes.is_some()
                 || notes_stdin
@@ -1096,6 +1126,11 @@ pub(crate) fn run(action: SendAction, cfg: &Config) -> ExitCode {
                 }
             } else if let Some(ref path) = text_file {
                 match read_text_from_file(path) {
+                    Ok(v) => Some(v),
+                    Err(err) => return emit_send_error(json_mode, &err, None),
+                }
+            } else if editor {
+                match read_text_from_editor() {
                     Ok(v) => Some(v),
                     Err(err) => return emit_send_error(json_mode, &err, None),
                 }
