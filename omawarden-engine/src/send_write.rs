@@ -1,9 +1,10 @@
-//! Daemon-owned Bitwarden **Send** mutations (Phase A Text Send create, edit,
-//! remove-password, and delete) with in-place cache reconciliation.
+//! Daemon-owned Bitwarden **Send** mutations (Text Send create, edit,
+//! remove-password, delete, and File Send v2 two-phase upload with rollback)
+//! with in-place cache reconciliation.
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::{json, Value};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::api::{ApiError, BitwardenApiClient, ClientContext};
 use crate::attachment_write::{
@@ -159,6 +160,11 @@ fn ambiguous_send_response(target: &str, candidates: &[crate::send::SendSummary]
             ids.join(", ")
         ),
     })
+}
+
+fn contextualize_send_file_error(err: String) -> String {
+    err.replace("Attachment", "File Send")
+        .replace("attachment", "file send")
 }
 
 fn effective_server_url<'a>(storage: &'a VaultStorage, fallback: &'a str) -> &'a str {
@@ -376,8 +382,8 @@ impl VaultManager {
                 WriteError::Rejected("File Send requires a non-empty file_path.".into())
             })?;
         let file_path = std::path::PathBuf::from(raw_file_path);
-        let resolved_file_name =
-            resolve_attachment_filename(&file_path, None).map_err(WriteError::Rejected)?;
+        let resolved_file_name = resolve_attachment_filename(&file_path, None)
+            .map_err(|e| WriteError::Rejected(contextualize_send_file_error(e)))?;
 
         let name = request
             .get("name")
@@ -435,8 +441,8 @@ impl VaultManager {
         let cfg = crate::config::ConfigManager::default().load();
         let max_mb = effective_max_send_file_size_mb(cfg.max_attachment_size_mb);
         let max_bytes = max_mb * 1024 * 1024;
-        let mut plaintext =
-            read_attachment_file_bounded(&file_path, max_bytes).map_err(WriteError::Rejected)?;
+        let mut plaintext = read_attachment_file_bounded(&file_path, max_bytes)
+            .map_err(|e| WriteError::Rejected(contextualize_send_file_error(e)))?;
 
         let (payload, enc_file_name, encrypted_blob) = {
             let unlocked = self
@@ -490,8 +496,8 @@ impl VaultManager {
             };
             let encrypted_blob = encrypt_attachment_blob(&plaintext, &send_key)
                 .map_err(|e| format!("Could not encrypt File Send payload: {e}"))?;
-            // Immediately scrub plaintext buffer before any network I/O
-            plaintext.clear();
+            // Immediately scrub plaintext buffer before any network I/O (Rule 6)
+            plaintext.zeroize();
             drop(plaintext);
 
             let body = json!({
@@ -513,8 +519,8 @@ impl VaultManager {
             (body, enc_file_name, encrypted_blob)
         };
 
-        let client = BitwardenApiClient::for_cipher_write(server, context).map_err(|_| {
-            WriteError::Rejected("Could not initialize the Send HTTP client.".into())
+        let client = BitwardenApiClient::for_attachment_upload(server, context).map_err(|_| {
+            WriteError::Rejected("Could not initialize the File Send HTTP client.".into())
         })?;
         let token = self.keyring_mgr.for_storage(&storage).access_token();
         let renew = || self.renew_for_account(&storage, context, generation);
@@ -559,15 +565,19 @@ impl VaultManager {
             .get("id")
             .or_else(|| send_response.get("Id"))
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or(WriteError::Unknown)?
+            .filter(|s| crate::attachment::is_safe_path_component(s))
+            .ok_or_else(|| {
+                WriteError::Rejected(
+                    "File Send v2 response contained a missing or unsafe Send id.".into(),
+                )
+            })?
             .to_string();
         let file_id = send_response
             .get("file")
             .or_else(|| send_response.get("File"))
             .and_then(|f| f.get("id").or_else(|| f.get("Id")))
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| crate::attachment::is_safe_path_component(s))
             .unwrap_or("")
             .to_string();
         let upload_type = init_resp
@@ -621,11 +631,7 @@ impl VaultManager {
                 }
             }
             Some(FILE_UPLOAD_TYPE_AZURE) => {
-                let allow_loopback_http = url::Url::parse(server)
-                    .ok()
-                    .and_then(|u| u.host_str().map(crate::api::is_loopback_host))
-                    .unwrap_or(false);
-                let azure_cfg = AzureUploadConfig::for_api_origin(allow_loopback_http);
+                let azure_cfg = AzureUploadConfig::for_api_origin(client.is_loopback_http_api());
                 let mut token_for_renew = token.clone();
                 let mut renew_sas = || -> Result<String, String> {
                     if file_id.is_empty() {
@@ -660,6 +666,7 @@ impl VaultManager {
                     azure_cfg,
                     &mut renew_sas,
                 )
+                .map_err(contextualize_send_file_error)
             }
             other => Err(format!(
                 "Unsupported File Send upload type '{other:?}'. Expected Direct (0) or Azure (1)."
@@ -668,25 +675,33 @@ impl VaultManager {
 
         if let Err(upload_err) = phase2_result {
             // Best-effort rollback via DELETE /api/sends/{send_id} so no orphaned Send remains
-            let rollback_res = match client.delete_send(&token, &send_id) {
-                Err(ApiError::HttpStatus(reqwest::StatusCode::UNAUTHORIZED, _)) => renew()
-                    .ok()
-                    .map(|fresh| client.delete_send(&fresh, &send_id))
-                    .unwrap_or(Ok(())),
-                other => other,
+            let rollback_res: Result<(), String> = match client.delete_send(&token, &send_id) {
+                Ok(()) => Ok(()),
+                Err(ApiError::HttpStatus(reqwest::StatusCode::UNAUTHORIZED, _)) => match renew() {
+                    Ok(fresh) => client
+                        .delete_send(&fresh, &send_id)
+                        .map_err(|e| format!("{e:?}")),
+                    Err(e) => Err(format!("token renewal failed during rollback: {e}")),
+                },
+                Err(e) => Err(format!("{e:?}")),
             };
-            if let Err(rb_err) = rollback_res {
-                crate::log_warn!(
-                    "omawarden:send",
-                    "File Send rollback DELETE failed for id '{}': {:?}",
-                    send_id,
-                    rb_err
-                );
-            }
             drop(_pending);
-            return Err(WriteError::Rejected(format!(
-                "File Send upload failed (rolled back): {upload_err}"
-            )));
+            return match rollback_res {
+                Ok(()) => Err(WriteError::Rejected(format!(
+                    "File Send upload failed (rolled back): {upload_err}"
+                ))),
+                Err(rb_err) => {
+                    crate::log_warn!(
+                        "omawarden:send",
+                        "File Send rollback DELETE failed for id '{}': {}",
+                        send_id,
+                        rb_err
+                    );
+                    Err(WriteError::Rejected(format!(
+                        "File Send upload failed ({upload_err}); rollback DELETE also failed ({rb_err}) — an incomplete File Send record may remain on the server."
+                    )))
+                }
+            };
         }
 
         drop(_pending);
@@ -1091,8 +1106,8 @@ impl VaultManager {
     where
         F: FnMut(&BitwardenApiClient, &str) -> Result<T, ApiError>,
     {
-        let client = BitwardenApiClient::for_cipher_write(server, context).map_err(|_| {
-            WriteError::Rejected("Could not initialize the Send HTTP client.".into())
+        let client = BitwardenApiClient::for_attachment_upload(server, context).map_err(|_| {
+            WriteError::Rejected("Could not initialize the File Send HTTP client.".into())
         })?;
         let token = self.keyring_mgr.for_storage(storage).access_token();
         let renew = || self.renew_for_account(storage, context, generation);

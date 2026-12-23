@@ -2284,6 +2284,11 @@ impl BitwardenApiClient {
     ) -> Result<(), ApiError> {
         let client = self.get_client()?;
         let url = format!("{}/sends/{}/file/{}", self.urls.api_url, send_id, file_id);
+        if !crate::attachment::is_same_origin(&self.urls.api_url, &url) {
+            return Err(ApiError::Http(
+                "Refusing File Send direct upload to cross-origin URL.".into(),
+            ));
+        }
         let mut resp = client
             .post(&url)
             .header("Authorization", format!("Bearer {}", access_token))
@@ -2320,6 +2325,11 @@ impl BitwardenApiClient {
             "{}/sends/{}/file/{}/renew",
             self.urls.api_url, send_id, file_id
         );
+        if !crate::attachment::is_same_origin(&self.urls.api_url, &url) {
+            return Err(ApiError::Http(
+                "Refusing File Send SAS renewal against cross-origin URL.".into(),
+            ));
+        }
         let mut resp = client
             .get(&url)
             .header("Authorization", format!("Bearer {}", access_token))

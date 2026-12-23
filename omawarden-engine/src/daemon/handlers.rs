@@ -765,7 +765,7 @@ pub fn handle_client_with_peer(
             }
         }
         "send_create" => {
-            let res = if req.get("file_path").is_some() {
+            let res = if req.get("file_path").is_some_and(|v| !v.is_null()) {
                 state
                     .vault_mgr
                     .create_file_send(&req, client_context.as_ref())

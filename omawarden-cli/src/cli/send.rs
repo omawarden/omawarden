@@ -70,7 +70,7 @@ pub(crate) enum SendAction {
             long,
             value_name = "PATH",
             conflicts_with_all = ["stdin", "text_file", "hidden"],
-            help = "Create a File Send from a local file path (Phase B file/v2)"
+            help = "Create a File Send from a local file path"
         )]
         file: Option<PathBuf>,
         #[arg(

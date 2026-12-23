@@ -667,14 +667,22 @@ fn file_send_fails_closed_when_daemon_lacks_send_file_capability() {
                 Ok((mut stream, _)) => {
                     let mut line = String::new();
                     let _ = BufReader::new(&stream).read_line(&mut line);
-                    let reply = json!({
-                        "ok": true,
-                        "pong": true,
-                        "protocol_version": 1,
-                        "schema_version": CURRENT_SCHEMA_VERSION,
-                        "capabilities": ["send_text"],
-                        "unlocked": true
-                    });
+                    let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                    let reply = if req["action"] == "send_list" {
+                        json!({
+                            "ok": true,
+                            "sends": []
+                        })
+                    } else {
+                        json!({
+                            "ok": true,
+                            "pong": true,
+                            "protocol_version": 1,
+                            "schema_version": CURRENT_SCHEMA_VERSION,
+                            "capabilities": ["send_text"],
+                            "unlocked": true
+                        })
+                    };
                     let _ = writeln!(stream, "{reply}");
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -702,6 +710,24 @@ fn file_send_fails_closed_when_daemon_lacks_send_file_capability() {
         .stdin(Stdio::null())
         .output()
         .expect("run omawarden send create --file");
+
+    // Meanwhile Text Send (`send list`) continues working against the same `send_text`-only daemon
+    let text_ok = Command::new(env!("CARGO_BIN_EXE_omawarden"))
+        .args(["send", "list", "--json"])
+        .env_clear()
+        .env("HOME", dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("OMAWARDEN_DATA_DIR", dir)
+        .env("OMAWARDEN_CONFIG_DIR", dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run omawarden send list");
+    assert!(
+        text_ok.status.success(),
+        "Text Send must still work without send_file: {}",
+        String::from_utf8_lossy(&text_ok.stdout)
+    );
 
     stop.store(true, Ordering::SeqCst);
     let _ = UnixStream::connect(&sock_path);
