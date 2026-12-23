@@ -14,6 +14,8 @@ pub(crate) enum IndexUpdate {
     ReplaceWithSends(Vec<VaultItem>, Vec<crate::send::SendItem>),
     Upsert(Box<VaultItem>),
     Remove(String),
+    UpsertSend(Box<crate::send::SendItem>),
+    RemoveSend(String),
     CiphertextOnly,
 }
 
@@ -115,6 +117,13 @@ impl VaultManager {
             }
             IndexUpdate::Remove(id) => {
                 items.retain(|cached| cached.id != id);
+            }
+            IndexUpdate::UpsertSend(send) => {
+                sends.retain(|cached| cached.id != send.id);
+                sends.push(*send);
+            }
+            IndexUpdate::RemoveSend(id) => {
+                sends.retain(|cached| cached.id != id);
             }
             IndexUpdate::CiphertextOnly => {}
         }

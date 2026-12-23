@@ -263,6 +263,7 @@ pub fn evaluate_matrix(
             Some(true) => FeatureStatus::Supported,
             Some(false) => FeatureStatus::Disabled,
             None if spec.name == "ssh-key-vault-item" => default_ssh_key_status(&identity, flavor),
+            None if spec.name == "bitwarden-send" => FeatureStatus::Supported,
             None => FeatureStatus::Disabled,
         };
 

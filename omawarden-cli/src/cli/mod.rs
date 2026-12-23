@@ -90,7 +90,7 @@ enum Commands {
         #[command(subcommand)]
         action: OrgAction,
     },
-    #[command(about = "Manage Bitwarden Sends (list, get)")]
+    #[command(about = "Manage Bitwarden Sends (list, get, create, edit, remove-password, delete)")]
     Send {
         #[command(subcommand)]
         action: SendAction,

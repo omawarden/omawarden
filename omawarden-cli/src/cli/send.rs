@@ -6,10 +6,17 @@ use omawarden_engine::daemon::{
 };
 use omawarden_engine::send::{resolve_send_field, SendItem, SendSummary};
 use serde_json::{json, Value};
-use std::io::IsTerminal;
-use std::process::ExitCode;
+use std::fs;
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use zeroize::Zeroizing;
+
+use super::io::parse_cli_bool;
 
 const TTY_REVEAL_HINT: &str = "Refusing to print sensitive Send output to an interactive terminal. Pass --reveal, --url, or --copy, or pipe stdout.";
+const RULE11_TEXT_ERR: &str = "Refusing --text: secrets passed in argv are visible to other users via /proc/<pid>/cmdline. Use --stdin, --text-file <PATH>, or $EDITOR.";
+const RULE11_PASSWORD_ERR: &str = "Refusing --password: secrets passed in argv are visible to other users via /proc/<pid>/cmdline. Use --password-stdin, --password-file <PATH>, or --prompt-password.";
 
 #[derive(Subcommand)]
 pub(crate) enum SendAction {
@@ -44,6 +51,267 @@ pub(crate) enum SendAction {
             help = "Copy the selected field (or share URL by default) via Clipboard Guard"
         )]
         copy: bool,
+        #[arg(long, help = "Output response in JSON format")]
+        json: bool,
+    },
+    #[command(about = "Create an end-to-end encrypted Text Send")]
+    Create {
+        #[arg(long, help = "Display name for the Send")]
+        name: String,
+        #[arg(long, hide = true)]
+        text: Option<String>,
+        #[arg(long, hide = true)]
+        password: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "text_file",
+            help = "Read Send text content from standard input"
+        )]
+        stdin: bool,
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "stdin",
+            help = "Read Send text content from a file"
+        )]
+        text_file: Option<PathBuf>,
+        #[arg(long, help = "Hide Send text by default for recipients")]
+        hidden: bool,
+        #[arg(
+            long,
+            conflicts_with = "notes_stdin",
+            help = "Private sender notes (not shown to recipients)"
+        )]
+        notes: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "notes",
+            help = "Read private sender notes from standard input"
+        )]
+        notes_stdin: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["password_file", "prompt_password"],
+            help = "Read optional access password from standard input"
+        )]
+        password_stdin: bool,
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with_all = ["password_stdin", "prompt_password"],
+            help = "Read optional access password from a file"
+        )]
+        password_file: Option<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with_all = ["password_stdin", "password_file"],
+            help = "Prompt interactively for an optional access password"
+        )]
+        prompt_password: bool,
+        #[arg(
+            long,
+            value_name = "DURATION",
+            conflicts_with = "deletion_date",
+            help = "Deletion window (e.g. 30m, 24h, 7d, max 31d; default 7d)"
+        )]
+        delete_in: Option<String>,
+        #[arg(
+            long,
+            value_name = "RFC3339",
+            conflicts_with = "delete_in",
+            help = "Explicit deletion timestamp (RFC 3339, max 31d from now)"
+        )]
+        deletion_date: Option<String>,
+        #[arg(
+            long,
+            value_name = "DURATION",
+            conflicts_with = "expiration_date",
+            help = "Optional expiration window (e.g. 1h, 24h, 7d)"
+        )]
+        expires_in: Option<String>,
+        #[arg(
+            long,
+            value_name = "RFC3339",
+            conflicts_with = "expires_in",
+            help = "Optional explicit expiration timestamp (RFC 3339)"
+        )]
+        expiration_date: Option<String>,
+        #[arg(
+            long,
+            value_name = "COUNT",
+            help = "Maximum number of recipient accesses"
+        )]
+        max_access_count: Option<u64>,
+        #[arg(long, help = "Create the Send in disabled state")]
+        disabled: bool,
+        #[arg(long, help = "Hide sender email from recipients")]
+        hide_email: bool,
+        #[arg(long, help = "Copy the newly created share URL via Clipboard Guard")]
+        copy: bool,
+        #[arg(
+            long,
+            alias = "force",
+            help = "Bypass Server Capability Matrix gating checks"
+        )]
+        ignore_server_capabilities: bool,
+        #[arg(long, help = "Output response in JSON format")]
+        json: bool,
+    },
+    #[command(about = "Edit an existing Send while preserving its share link")]
+    Edit {
+        #[arg(help = "Send ID, access ID, or name")]
+        target: String,
+        #[arg(long, help = "New display name")]
+        name: Option<String>,
+        #[arg(long, hide = true)]
+        text: Option<String>,
+        #[arg(long, hide = true)]
+        password: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "text_file",
+            help = "Read replacement Send text from standard input"
+        )]
+        stdin: bool,
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "stdin",
+            help = "Read replacement Send text from a file"
+        )]
+        text_file: Option<PathBuf>,
+        #[arg(long, value_parser = parse_cli_bool, help = "Toggle hidden text (true/false)")]
+        hidden: Option<bool>,
+        #[arg(
+            long,
+            conflicts_with_all = ["notes_stdin", "clear_notes"],
+            help = "Set private sender notes"
+        )]
+        notes: Option<String>,
+        #[arg(
+            long,
+            conflicts_with_all = ["notes", "clear_notes"],
+            help = "Read replacement private sender notes from standard input"
+        )]
+        notes_stdin: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["notes", "notes_stdin"],
+            help = "Clear private sender notes"
+        )]
+        clear_notes: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["password_file", "prompt_password"],
+            help = "Read new access password from standard input"
+        )]
+        password_stdin: bool,
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with_all = ["password_stdin", "prompt_password"],
+            help = "Read new access password from a file"
+        )]
+        password_file: Option<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with_all = ["password_stdin", "password_file"],
+            help = "Prompt interactively for a new access password"
+        )]
+        prompt_password: bool,
+        #[arg(
+            long,
+            value_name = "DURATION",
+            conflicts_with = "deletion_date",
+            help = "Updated deletion window (e.g. 24h, 7d, max 31d)"
+        )]
+        delete_in: Option<String>,
+        #[arg(
+            long,
+            value_name = "RFC3339",
+            conflicts_with = "delete_in",
+            help = "Updated deletion timestamp (RFC 3339)"
+        )]
+        deletion_date: Option<String>,
+        #[arg(
+            long,
+            value_name = "DURATION",
+            conflicts_with_all = ["expiration_date", "clear_expiration"],
+            help = "Updated expiration window"
+        )]
+        expires_in: Option<String>,
+        #[arg(
+            long,
+            value_name = "RFC3339",
+            conflicts_with_all = ["expires_in", "clear_expiration"],
+            help = "Updated expiration timestamp (RFC 3339)"
+        )]
+        expiration_date: Option<String>,
+        #[arg(
+            long,
+            conflicts_with_all = ["expires_in", "expiration_date"],
+            help = "Clear expiration date"
+        )]
+        clear_expiration: bool,
+        #[arg(
+            long,
+            value_name = "COUNT",
+            conflicts_with = "clear_max_access_count",
+            help = "Updated maximum access count"
+        )]
+        max_access_count: Option<u64>,
+        #[arg(
+            long,
+            conflicts_with = "max_access_count",
+            help = "Remove maximum access count limit"
+        )]
+        clear_max_access_count: bool,
+        #[arg(long, value_parser = parse_cli_bool, help = "Enable or disable the Send (true/false)")]
+        disabled: Option<bool>,
+        #[arg(long, value_parser = parse_cli_bool, help = "Toggle hiding sender email (true/false)")]
+        hide_email: Option<bool>,
+        #[arg(
+            long,
+            alias = "force",
+            help = "Bypass Server Capability Matrix gating checks"
+        )]
+        ignore_server_capabilities: bool,
+        #[arg(long, help = "Output response in JSON format")]
+        json: bool,
+    },
+    #[command(
+        name = "remove-password",
+        about = "Remove password protection from an existing Send"
+    )]
+    RemovePassword {
+        #[arg(help = "Send ID, access ID, or name")]
+        target: String,
+        #[arg(long, help = "Skip interactive confirmation prompt")]
+        yes: bool,
+        #[arg(
+            long,
+            alias = "force",
+            help = "Bypass Server Capability Matrix gating checks"
+        )]
+        ignore_server_capabilities: bool,
+        #[arg(long, help = "Output response in JSON format")]
+        json: bool,
+    },
+    #[command(
+        aliases = ["rm", "remove"],
+        about = "Permanently delete a Send"
+    )]
+    Delete {
+        #[arg(help = "Send ID, access ID, or name")]
+        target: String,
+        #[arg(long, help = "Skip interactive confirmation prompt")]
+        yes: bool,
+        #[arg(
+            long,
+            alias = "force",
+            help = "Bypass Server Capability Matrix gating checks"
+        )]
+        ignore_server_capabilities: bool,
         #[arg(long, help = "Output response in JSON format")]
         json: bool,
     },
@@ -85,6 +353,168 @@ fn emit_send_error(json_mode: bool, error: &str, candidates: Option<&[Value]>) -
         }
     }
     ExitCode::FAILURE
+}
+
+fn check_rule11_and_stdin_conflicts(
+    text_argv: &Option<String>,
+    password_argv: &Option<String>,
+    stdin: bool,
+    password_stdin: bool,
+    notes_stdin: bool,
+) -> Result<(), String> {
+    if text_argv.is_some() {
+        return Err(RULE11_TEXT_ERR.to_string());
+    }
+    if password_argv.is_some() {
+        return Err(RULE11_PASSWORD_ERR.to_string());
+    }
+    let stdin_count = usize::from(stdin) + usize::from(password_stdin) + usize::from(notes_stdin);
+    if stdin_count > 1 {
+        return Err(
+            "Cannot combine multiple *-stdin flags (--stdin, --password-stdin, --notes-stdin). Supply one via --text-file <PATH> or --password-file <PATH>."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn read_stdin_all() -> Result<Zeroizing<String>, String> {
+    let mut buf = Zeroizing::new(String::new());
+    io::stdin()
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("Failed to read from standard input: {e}"))?;
+    Ok(buf)
+}
+
+fn read_secret_line_from_stdin() -> Result<Zeroizing<String>, String> {
+    let mut buf = read_stdin_all()?;
+    let trimmed = buf.trim_end_matches(&['\r', '\n'][..]).to_string();
+    buf.clear();
+    Ok(Zeroizing::new(trimmed))
+}
+
+fn read_text_from_file(path: &Path) -> Result<Zeroizing<String>, String> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read text file '{}': {e}", path.display()))?;
+    Ok(Zeroizing::new(content))
+}
+
+fn read_password_from_file(path: &Path) -> Result<Zeroizing<String>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read password file '{}': {e}", path.display()))?;
+    let trimmed = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
+    if trimmed.is_empty() {
+        return Err(format!("Password file '{}' is empty.", path.display()));
+    }
+    Ok(Zeroizing::new(trimmed))
+}
+
+fn read_text_from_editor() -> Result<Zeroizing<String>, String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(
+            "Send text content is required. Provide --stdin, --text-file <PATH>, or run interactively to use $EDITOR."
+                .to_string(),
+        );
+    }
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".to_string());
+    let temp = tempfile::Builder::new()
+        .prefix("omawarden-send-")
+        .suffix(".txt")
+        .tempfile()
+        .map_err(|e| format!("Failed to create temporary editor file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600));
+    }
+    let status = Command::new(&editor)
+        .arg(temp.path())
+        .status()
+        .map_err(|e| format!("Failed to launch editor '{editor}': {e}"))?;
+    if !status.success() {
+        return Err(format!("Editor '{editor}' exited unsuccessfully."));
+    }
+    let content = fs::read_to_string(temp.path())
+        .map_err(|e| format!("Failed to read edited Send text: {e}"))?;
+    let _ = fs::write(temp.path(), vec![0u8; content.len().max(1)]);
+    Ok(Zeroizing::new(content))
+}
+
+fn resolve_optional_password(
+    password_stdin: bool,
+    password_file: Option<&Path>,
+    prompt_password: bool,
+) -> Result<Option<Zeroizing<String>>, String> {
+    if password_stdin {
+        let pw = read_secret_line_from_stdin()?;
+        if pw.is_empty() {
+            return Err("Password read from --password-stdin is empty.".to_string());
+        }
+        return Ok(Some(pw));
+    }
+    if let Some(path) = password_file {
+        return Ok(Some(read_password_from_file(path)?));
+    }
+    if prompt_password {
+        if !io::stdin().is_terminal() {
+            return Err(
+                "--prompt-password requires an interactive terminal. Use --password-stdin or --password-file <PATH>."
+                    .to_string(),
+            );
+        }
+        let pw = Zeroizing::new(
+            rpassword::prompt_password("Send access password: ")
+                .map_err(|e| format!("Failed to read password: {e}"))?,
+        );
+        if pw.is_empty() {
+            return Err("Send access password cannot be empty.".to_string());
+        }
+        let confirm = Zeroizing::new(
+            rpassword::prompt_password("Confirm Send access password: ")
+                .map_err(|e| format!("Failed to read password confirmation: {e}"))?,
+        );
+        if pw.as_str() != confirm.as_str() {
+            return Err("Send access passwords do not match.".to_string());
+        }
+        return Ok(Some(pw));
+    }
+    Ok(None)
+}
+
+fn confirm_destructive(
+    prompt: &str,
+    yes: bool,
+    json_mode: bool,
+    action_desc: &str,
+) -> Result<(), ExitCode> {
+    let is_interactive =
+        (io::stdin().is_terminal() || std::env::var_os("OMA_FORCE_PROMPT").is_some()) && !json_mode;
+    if !yes && !is_interactive {
+        return Err(emit_send_error(
+            json_mode,
+            &format!(
+                "Confirmation required to {action_desc}. Pass --yes to confirm in non-interactive or --json mode."
+            ),
+            None,
+        ));
+    }
+    if yes {
+        return Ok(());
+    }
+    eprint!("{prompt} [y/N]: ");
+    let _ = io::stderr().flush();
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err() {
+        return Err(emit_send_error(json_mode, "Cancelled.", None));
+    }
+    let trimmed = answer.trim().to_ascii_lowercase();
+    if trimmed == "y" || trimmed == "yes" {
+        Ok(())
+    } else {
+        Err(emit_send_error(json_mode, "Cancelled.", None))
+    }
 }
 
 fn dispatch_send_request(
@@ -134,6 +564,43 @@ fn dispatch_send_request(
     }
 
     Ok(reply)
+}
+
+fn copy_send_value(
+    value: &str,
+    sensitive: bool,
+    lock_generation: Option<u64>,
+    cfg: &Config,
+    json_mode: bool,
+) -> Result<i64, ExitCode> {
+    let guard = ClipboardGuard::default();
+    if !guard.is_available() {
+        let err_msg = guard
+            .unavailable_reason()
+            .unwrap_or_else(|| "Clipboard utility not found.".to_string());
+        return Err(emit_send_error(json_mode, &err_msg, None));
+    }
+    let timeout_secs = cfg.clipboard_clear_seconds;
+    let ok = if sensitive {
+        let Some(generation) = lock_generation else {
+            return Err(emit_send_error(
+                json_mode,
+                "Vault session lock generation unavailable for secure clipboard copy.",
+                None,
+            ));
+        };
+        guard.copy_in_session(value, true, timeout_secs, generation)
+    } else {
+        guard.copy(value, false, timeout_secs)
+    };
+    if !ok {
+        return Err(emit_send_error(
+            json_mode,
+            "Failed to copy Send field to clipboard.",
+            None,
+        ));
+    }
+    Ok(if sensitive { timeout_secs } else { 0 })
 }
 
 fn render_send_summary_card(send: &SendItem, redact_sensitive: bool) -> String {
@@ -255,10 +722,8 @@ fn handle_send_list(json_mode: bool) -> ExitCode {
 }
 
 fn handle_send_get(args: SendGetArgs<'_>, cfg: &Config) -> ExitCode {
-    let stdout_is_tty = std::io::stdout().is_terminal();
+    let stdout_is_tty = io::stdout().is_terminal();
 
-    // Full JSON output contains text, notes, and share_url; require --reveal on TTY unless
-    // --field/--url/--copy narrows or redirects output.
     if args.json_mode
         && stdout_is_tty
         && !args.reveal
@@ -303,34 +768,11 @@ fn handle_send_get(args: SendGetArgs<'_>, cfg: &Config) -> ExitCode {
             Ok(v) => v,
             Err(err) => return emit_send_error(args.json_mode, &err, None),
         };
-        let guard = ClipboardGuard::default();
-        if !guard.is_available() {
-            let err_msg = guard
-                .unavailable_reason()
-                .unwrap_or_else(|| "Clipboard utility not found.".to_string());
-            return emit_send_error(args.json_mode, &err_msg, None);
-        }
-        let timeout_secs = cfg.clipboard_clear_seconds;
-        let ok = if sensitive {
-            let Some(generation) = lock_generation else {
-                return emit_send_error(
-                    args.json_mode,
-                    "Vault session lock generation unavailable for secure clipboard copy.",
-                    None,
-                );
+        let effective_timeout =
+            match copy_send_value(&value, sensitive, lock_generation, cfg, args.json_mode) {
+                Ok(t) => t,
+                Err(code) => return code,
             };
-            guard.copy_in_session(&value, true, timeout_secs, generation)
-        } else {
-            guard.copy(&value, false, timeout_secs)
-        };
-        if !ok {
-            return emit_send_error(
-                args.json_mode,
-                "Failed to copy Send field to clipboard.",
-                None,
-            );
-        }
-        let effective_timeout = if sensitive { timeout_secs } else { 0 };
         if args.json_mode {
             println!(
                 "{}",
@@ -425,5 +867,421 @@ pub(crate) fn run(action: SendAction, cfg: &Config) -> ExitCode {
             },
             cfg,
         ),
+        SendAction::Create {
+            name,
+            text,
+            password,
+            stdin,
+            text_file,
+            hidden,
+            notes,
+            notes_stdin,
+            password_stdin,
+            password_file,
+            prompt_password,
+            delete_in,
+            deletion_date,
+            expires_in,
+            expiration_date,
+            max_access_count,
+            disabled,
+            hide_email,
+            copy,
+            ignore_server_capabilities,
+            json: json_mode,
+        } => {
+            if let Err(err) = check_rule11_and_stdin_conflicts(
+                &text,
+                &password,
+                stdin,
+                password_stdin,
+                notes_stdin,
+            ) {
+                return emit_send_error(json_mode, &err, None);
+            }
+
+            let text_val = if stdin {
+                match read_stdin_all() {
+                    Ok(v) => v,
+                    Err(err) => return emit_send_error(json_mode, &err, None),
+                }
+            } else if let Some(ref path) = text_file {
+                match read_text_from_file(path) {
+                    Ok(v) => v,
+                    Err(err) => return emit_send_error(json_mode, &err, None),
+                }
+            } else {
+                match read_text_from_editor() {
+                    Ok(v) => v,
+                    Err(err) => return emit_send_error(json_mode, &err, None),
+                }
+            };
+
+            let notes_val = if notes_stdin {
+                match read_stdin_all() {
+                    Ok(v) => Some(v),
+                    Err(err) => return emit_send_error(json_mode, &err, None),
+                }
+            } else {
+                notes.map(Zeroizing::new)
+            };
+
+            let password_val = match resolve_optional_password(
+                password_stdin,
+                password_file.as_deref(),
+                prompt_password,
+            ) {
+                Ok(v) => v,
+                Err(err) => return emit_send_error(json_mode, &err, None),
+            };
+
+            let mut req = json!({
+                "action": "send_create",
+                "name": name,
+                "text": text_val.as_str(),
+                "hidden": hidden,
+                "disabled": disabled,
+                "hide_email": hide_email,
+                "ignore_server_capabilities": ignore_server_capabilities,
+            });
+            if let Some(ref n) = notes_val {
+                req["notes"] = json!(n.as_str());
+            }
+            if let Some(ref pw) = password_val {
+                req["password"] = json!(pw.as_str());
+            }
+            if let Some(ref d) = delete_in {
+                req["delete_in"] = json!(d);
+            }
+            if let Some(ref d) = deletion_date {
+                req["deletion_date"] = json!(d);
+            }
+            if let Some(ref e) = expires_in {
+                req["expires_in"] = json!(e);
+            }
+            if let Some(ref e) = expiration_date {
+                req["expiration_date"] = json!(e);
+            }
+            if let Some(max) = max_access_count {
+                req["max_access_count"] = json!(max);
+            }
+
+            let reply = match dispatch_send_request(&req, json_mode, "Failed to create Send.") {
+                Ok(r) => r,
+                Err(code) => return code,
+            };
+
+            let lock_generation = reply.get("lock_generation").and_then(Value::as_u64);
+            let send: SendItem = match serde_json::from_value(reply["send"].clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    return emit_send_error(
+                        json_mode,
+                        &format!("Failed to parse created Send payload: {e}"),
+                        None,
+                    );
+                }
+            };
+
+            if copy {
+                let effective_timeout =
+                    match copy_send_value(&send.share_url, true, lock_generation, cfg, json_mode) {
+                        Ok(t) => t,
+                        Err(code) => return code,
+                    };
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "outcome": reply["outcome"],
+                            "send": send,
+                            "copied": true,
+                            "timeout": effective_timeout,
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    println!(
+                        "Created Send '{}' ({}). Share URL copied to clipboard (auto-clears in {effective_timeout}s).",
+                        send.name, send.id
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "outcome": reply["outcome"],
+                        "send": send,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("{}", send.share_url);
+            }
+            ExitCode::SUCCESS
+        }
+        SendAction::Edit {
+            target,
+            name,
+            text,
+            password,
+            stdin,
+            text_file,
+            hidden,
+            notes,
+            notes_stdin,
+            clear_notes,
+            password_stdin,
+            password_file,
+            prompt_password,
+            delete_in,
+            deletion_date,
+            expires_in,
+            expiration_date,
+            clear_expiration,
+            max_access_count,
+            clear_max_access_count,
+            disabled,
+            hide_email,
+            ignore_server_capabilities,
+            json: json_mode,
+        } => {
+            if let Err(err) = check_rule11_and_stdin_conflicts(
+                &text,
+                &password,
+                stdin,
+                password_stdin,
+                notes_stdin,
+            ) {
+                return emit_send_error(json_mode, &err, None);
+            }
+
+            let has_mutation = name.is_some()
+                || stdin
+                || text_file.is_some()
+                || hidden.is_some()
+                || notes.is_some()
+                || notes_stdin
+                || clear_notes
+                || password_stdin
+                || password_file.is_some()
+                || prompt_password
+                || delete_in.is_some()
+                || deletion_date.is_some()
+                || expires_in.is_some()
+                || expiration_date.is_some()
+                || clear_expiration
+                || max_access_count.is_some()
+                || clear_max_access_count
+                || disabled.is_some()
+                || hide_email.is_some();
+
+            if !has_mutation {
+                return emit_send_error(
+                    json_mode,
+                    "No fields specified to edit. Provide at least one field flag.",
+                    None,
+                );
+            }
+
+            let text_val = if stdin {
+                match read_stdin_all() {
+                    Ok(v) => Some(v),
+                    Err(err) => return emit_send_error(json_mode, &err, None),
+                }
+            } else if let Some(ref path) = text_file {
+                match read_text_from_file(path) {
+                    Ok(v) => Some(v),
+                    Err(err) => return emit_send_error(json_mode, &err, None),
+                }
+            } else {
+                None
+            };
+
+            let notes_val = if notes_stdin {
+                match read_stdin_all() {
+                    Ok(v) => Some(v),
+                    Err(err) => return emit_send_error(json_mode, &err, None),
+                }
+            } else {
+                notes.map(Zeroizing::new)
+            };
+
+            let password_val = match resolve_optional_password(
+                password_stdin,
+                password_file.as_deref(),
+                prompt_password,
+            ) {
+                Ok(v) => v,
+                Err(err) => return emit_send_error(json_mode, &err, None),
+            };
+
+            let mut req = json!({
+                "action": "send_edit",
+                "target": target,
+                "ignore_server_capabilities": ignore_server_capabilities,
+            });
+            if let Some(ref n) = name {
+                req["name"] = json!(n);
+            }
+            if let Some(ref t) = text_val {
+                req["text"] = json!(t.as_str());
+            }
+            if let Some(h) = hidden {
+                req["hidden"] = json!(h);
+            }
+            if clear_notes {
+                req["clear_notes"] = json!(true);
+            } else if let Some(ref n) = notes_val {
+                req["notes"] = json!(n.as_str());
+            }
+            if let Some(ref pw) = password_val {
+                req["password"] = json!(pw.as_str());
+            }
+            if let Some(ref d) = delete_in {
+                req["delete_in"] = json!(d);
+            }
+            if let Some(ref d) = deletion_date {
+                req["deletion_date"] = json!(d);
+            }
+            if clear_expiration {
+                req["clear_expiration"] = json!(true);
+            } else {
+                if let Some(ref e) = expires_in {
+                    req["expires_in"] = json!(e);
+                }
+                if let Some(ref e) = expiration_date {
+                    req["expiration_date"] = json!(e);
+                }
+            }
+            if clear_max_access_count {
+                req["clear_max_access_count"] = json!(true);
+            } else if let Some(max) = max_access_count {
+                req["max_access_count"] = json!(max);
+            }
+            if let Some(d) = disabled {
+                req["disabled"] = json!(d);
+            }
+            if let Some(h) = hide_email {
+                req["hide_email"] = json!(h);
+            }
+
+            let reply = match dispatch_send_request(&req, json_mode, "Failed to edit Send.") {
+                Ok(r) => r,
+                Err(code) => return code,
+            };
+
+            let send: SendItem = match serde_json::from_value(reply["send"].clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    return emit_send_error(
+                        json_mode,
+                        &format!("Failed to parse edited Send payload: {e}"),
+                        None,
+                    );
+                }
+            };
+
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "outcome": reply["outcome"],
+                        "send": send,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("Updated Send '{}' ({}).", send.name, send.id);
+            }
+            ExitCode::SUCCESS
+        }
+        SendAction::RemovePassword {
+            target,
+            yes,
+            ignore_server_capabilities,
+            json: json_mode,
+        } => {
+            if let Err(code) = confirm_destructive(
+                &format!("Remove password protection from Send '{target}'?"),
+                yes,
+                json_mode,
+                "remove password protection from a Send",
+            ) {
+                return code;
+            }
+            let req = json!({
+                "action": "send_remove_password",
+                "target": target,
+                "ignore_server_capabilities": ignore_server_capabilities,
+            });
+            let reply =
+                match dispatch_send_request(&req, json_mode, "Failed to remove Send password.") {
+                    Ok(r) => r,
+                    Err(code) => return code,
+                };
+            let send: SendItem = match serde_json::from_value(reply["send"].clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    return emit_send_error(
+                        json_mode,
+                        &format!("Failed to parse Send payload: {e}"),
+                        None,
+                    );
+                }
+            };
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "outcome": reply["outcome"],
+                        "send": send,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("Removed password from Send '{}' ({}).", send.name, send.id);
+            }
+            ExitCode::SUCCESS
+        }
+        SendAction::Delete {
+            target,
+            yes,
+            ignore_server_capabilities,
+            json: json_mode,
+        } => {
+            if let Err(code) = confirm_destructive(
+                &format!("Permanently delete Send '{target}'?"),
+                yes,
+                json_mode,
+                "delete a Send",
+            ) {
+                return code;
+            }
+            let req = json!({
+                "action": "send_delete",
+                "target": target,
+                "ignore_server_capabilities": ignore_server_capabilities,
+            });
+            let reply = match dispatch_send_request(&req, json_mode, "Failed to delete Send.") {
+                Ok(r) => r,
+                Err(code) => return code,
+            };
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&reply).unwrap());
+            } else {
+                let name = reply["name"].as_str().unwrap_or(&target);
+                let id = reply["id"].as_str().unwrap_or("");
+                println!("Deleted Send '{name}' ({id}).");
+            }
+            ExitCode::SUCCESS
+        }
     }
 }

@@ -168,6 +168,10 @@ pub fn handle_client_with_peer(
                 | "folder_resolve"
                 | "attachment_upload"
                 | "attachment_delete"
+                | "send_create"
+                | "send_edit"
+                | "send_remove_password"
+                | "send_delete"
                 | "sync"
         )
         || ((action == "stop" || action == "set_auto_lock") && is_unlocked);
@@ -760,6 +764,28 @@ pub fn handle_client_with_peer(
                 Err(err) => json!({ "ok": false, "error": err }),
             }
         }
+        "send_create" => match state
+            .vault_mgr
+            .create_text_send(&req, client_context.as_ref())
+        {
+            Ok(receipt) => receipt,
+            Err(error) => error.response(),
+        },
+        "send_edit" => match state.vault_mgr.edit_send(&req, client_context.as_ref()) {
+            Ok(receipt) => receipt,
+            Err(error) => error.response(),
+        },
+        "send_remove_password" => match state
+            .vault_mgr
+            .remove_send_password(&req, client_context.as_ref())
+        {
+            Ok(receipt) => receipt,
+            Err(error) => error.response(),
+        },
+        "send_delete" => match state.vault_mgr.delete_send(&req, client_context.as_ref()) {
+            Ok(receipt) => receipt,
+            Err(error) => error.response(),
+        },
         "vault_export" => {
             let format_raw = req
                 .get("format")
