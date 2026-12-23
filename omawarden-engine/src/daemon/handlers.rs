@@ -764,13 +764,21 @@ pub fn handle_client_with_peer(
                 Err(err) => json!({ "ok": false, "error": err }),
             }
         }
-        "send_create" => match state
-            .vault_mgr
-            .create_text_send(&req, client_context.as_ref())
-        {
-            Ok(receipt) => receipt,
-            Err(error) => error.response(),
-        },
+        "send_create" => {
+            let res = if req.get("file_path").is_some() {
+                state
+                    .vault_mgr
+                    .create_file_send(&req, client_context.as_ref())
+            } else {
+                state
+                    .vault_mgr
+                    .create_text_send(&req, client_context.as_ref())
+            };
+            match res {
+                Ok(receipt) => receipt,
+                Err(error) => error.response(),
+            }
+        }
         "send_edit" => match state.vault_mgr.edit_send(&req, client_context.as_ref()) {
             Ok(receipt) => receipt,
             Err(error) => error.response(),

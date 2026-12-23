@@ -1507,6 +1507,22 @@ fn test_send_crypto_bitwarden_interop_vectors() {
         .unwrap();
     assert_eq!(decrypted, b"top secret text");
 
+    // File Send EncArrayBuffer round-trip with per-Send HKDF key + MAC tamper rejection
+    let file_plaintext = b"\x89PNG\r\n\x1a\nbitwarden-send-file-payload";
+    let enc_blob = encrypt_attachment_blob(file_plaintext, &send_key)
+        .expect("EncArrayBuffer encryption under Send key must succeed");
+    assert_eq!(enc_blob[0], 0x02);
+    let dec_blob = decrypt_attachment_blob(&enc_blob, &send_key)
+        .expect("EncArrayBuffer decryption under Send key must succeed");
+    assert_eq!(dec_blob.as_slice(), file_plaintext);
+    let mut tampered_blob = enc_blob.clone();
+    let last = tampered_blob.len() - 1;
+    tampered_blob[last] ^= 0xFF;
+    assert!(matches!(
+        decrypt_attachment_blob(&tampered_blob, &send_key),
+        Err(CryptoError::DecryptionFailed(_)) | Err(CryptoError::MacMismatch)
+    ));
+
     // Reject wrapped key that does not decrypt to 16 bytes
     let bad_wrapped = user_key.encrypt(&[0xAA; 32]).unwrap();
     assert_eq!(

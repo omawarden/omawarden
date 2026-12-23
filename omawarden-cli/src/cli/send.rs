@@ -2,7 +2,8 @@ use clap::Subcommand;
 use omawarden_engine::clipboard::ClipboardGuard;
 use omawarden_engine::config::Config;
 use omawarden_engine::daemon::{
-    dispatch_daemon_request, ensure_daemon_capability, DispatchError, CAPABILITY_SEND_TEXT,
+    dispatch_daemon_request, ensure_daemon_capability, DispatchError, CAPABILITY_SEND_FILE,
+    CAPABILITY_SEND_TEXT,
 };
 use omawarden_engine::send::{resolve_send_field, SendItem, SendSummary};
 use serde_json::{json, Value};
@@ -54,28 +55,42 @@ pub(crate) enum SendAction {
         #[arg(long, help = "Output response in JSON format")]
         json: bool,
     },
-    #[command(about = "Create an end-to-end encrypted Text Send")]
+    #[command(about = "Create an end-to-end encrypted Text or File Send")]
     Create {
-        #[arg(long, help = "Display name for the Send")]
-        name: String,
+        #[arg(
+            long,
+            help = "Display name for the Send (defaults to file basename when --file is set)"
+        )]
+        name: Option<String>,
         #[arg(long, hide = true)]
         text: Option<String>,
         #[arg(long, hide = true)]
         password: Option<String>,
         #[arg(
             long,
-            conflicts_with = "text_file",
+            value_name = "PATH",
+            conflicts_with_all = ["stdin", "text_file", "hidden"],
+            help = "Create a File Send from a local file path (Phase B file/v2)"
+        )]
+        file: Option<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with_all = ["text_file", "file"],
             help = "Read Send text content from standard input"
         )]
         stdin: bool,
         #[arg(
             long,
             value_name = "PATH",
-            conflicts_with = "stdin",
+            conflicts_with_all = ["stdin", "file"],
             help = "Read Send text content from a file"
         )]
         text_file: Option<PathBuf>,
-        #[arg(long, help = "Hide Send text by default for recipients")]
+        #[arg(
+            long,
+            conflicts_with = "file",
+            help = "Hide Send text by default for recipients"
+        )]
         hidden: bool,
         #[arg(
             long,
@@ -540,12 +555,13 @@ fn confirm_destructive(
     }
 }
 
-fn dispatch_send_request(
+fn dispatch_send_request_with_capability(
+    capability: &str,
     req: &Value,
     json_mode: bool,
     default_error: &str,
 ) -> Result<Value, ExitCode> {
-    let ping = ensure_daemon_capability(CAPABILITY_SEND_TEXT)
+    let ping = ensure_daemon_capability(capability)
         .map_err(|err| emit_send_error(json_mode, &err, None))?;
     if ping["unlocked"] != true {
         return Err(emit_send_error(
@@ -587,6 +603,14 @@ fn dispatch_send_request(
     }
 
     Ok(reply)
+}
+
+fn dispatch_send_request(
+    req: &Value,
+    json_mode: bool,
+    default_error: &str,
+) -> Result<Value, ExitCode> {
+    dispatch_send_request_with_capability(CAPABILITY_SEND_TEXT, req, json_mode, default_error)
 }
 
 fn copy_send_value(
@@ -894,6 +918,7 @@ pub(crate) fn run(action: SendAction, cfg: &Config) -> ExitCode {
             name,
             text,
             password,
+            file,
             stdin,
             text_file,
             hidden,
@@ -923,23 +948,6 @@ pub(crate) fn run(action: SendAction, cfg: &Config) -> ExitCode {
                 return emit_send_error(json_mode, &err, None);
             }
 
-            let text_val = if stdin {
-                match read_stdin_all() {
-                    Ok(v) => v,
-                    Err(err) => return emit_send_error(json_mode, &err, None),
-                }
-            } else if let Some(ref path) = text_file {
-                match read_text_from_file(path) {
-                    Ok(v) => v,
-                    Err(err) => return emit_send_error(json_mode, &err, None),
-                }
-            } else {
-                match read_text_from_editor() {
-                    Ok(v) => v,
-                    Err(err) => return emit_send_error(json_mode, &err, None),
-                }
-            };
-
             let notes_val = if notes_stdin {
                 match read_stdin_all() {
                     Ok(v) => Some(v),
@@ -958,15 +966,68 @@ pub(crate) fn run(action: SendAction, cfg: &Config) -> ExitCode {
                 Err(err) => return emit_send_error(json_mode, &err, None),
             };
 
-            let mut req = json!({
-                "action": "send_create",
-                "name": name,
-                "text": text_val.as_str(),
-                "hidden": hidden,
-                "disabled": disabled,
-                "hide_email": hide_email,
-                "ignore_server_capabilities": ignore_server_capabilities,
-            });
+            let (required_capability, mut req) = if let Some(ref file_path) = file {
+                let abs_path = if file_path.is_absolute() {
+                    file_path.clone()
+                } else {
+                    match std::env::current_dir() {
+                        Ok(cwd) => cwd.join(file_path),
+                        Err(e) => {
+                            return emit_send_error(
+                                json_mode,
+                                &format!("Cannot resolve current directory for --file: {e}"),
+                                None,
+                            );
+                        }
+                    }
+                };
+                let mut r = json!({
+                    "action": "send_create",
+                    "file_path": abs_path.to_string_lossy(),
+                    "disabled": disabled,
+                    "hide_email": hide_email,
+                    "ignore_server_capabilities": ignore_server_capabilities,
+                });
+                if let Some(ref n) = name {
+                    r["name"] = json!(n);
+                }
+                (CAPABILITY_SEND_FILE, r)
+            } else {
+                let Some(ref send_name) = name else {
+                    return emit_send_error(
+                        json_mode,
+                        "Text Send requires --name <NAME> (or pass --file <PATH> to create a File Send).",
+                        None,
+                    );
+                };
+                let text_val = if stdin {
+                    match read_stdin_all() {
+                        Ok(v) => v,
+                        Err(err) => return emit_send_error(json_mode, &err, None),
+                    }
+                } else if let Some(ref path) = text_file {
+                    match read_text_from_file(path) {
+                        Ok(v) => v,
+                        Err(err) => return emit_send_error(json_mode, &err, None),
+                    }
+                } else {
+                    match read_text_from_editor() {
+                        Ok(v) => v,
+                        Err(err) => return emit_send_error(json_mode, &err, None),
+                    }
+                };
+                let r = json!({
+                    "action": "send_create",
+                    "name": send_name,
+                    "text": text_val.as_str(),
+                    "hidden": hidden,
+                    "disabled": disabled,
+                    "hide_email": hide_email,
+                    "ignore_server_capabilities": ignore_server_capabilities,
+                });
+                (CAPABILITY_SEND_TEXT, r)
+            };
+
             if let Some(ref n) = notes_val {
                 req["notes"] = json!(n.as_str());
             }
@@ -989,7 +1050,12 @@ pub(crate) fn run(action: SendAction, cfg: &Config) -> ExitCode {
                 req["max_access_count"] = json!(max);
             }
 
-            let reply = match dispatch_send_request(&req, json_mode, "Failed to create Send.") {
+            let reply = match dispatch_send_request_with_capability(
+                required_capability,
+                &req,
+                json_mode,
+                "Failed to create Send.",
+            ) {
                 Ok(r) => r,
                 Err(code) => return code,
             };

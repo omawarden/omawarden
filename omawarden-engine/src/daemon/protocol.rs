@@ -203,6 +203,9 @@ pub const CAPABILITY_MACOS_QUICK_UNLOCK: &str = "macos_quick_unlock";
 /// and Phase A Text Send mutations) (ADR-0037).
 pub const CAPABILITY_SEND_TEXT: &str = "send_text";
 
+/// Capability identifier for **Bitwarden Send** Phase B File Send (`file/v2`) creation (ADR-0037).
+pub const CAPABILITY_SEND_FILE: &str = "send_file";
+
 /// Authoritative list of fine-grained local Daemon Protocol capabilities advertised
 /// in `ping.capabilities` (ADR-0037).
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -218,6 +221,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_VAULT_EXPORT_IMPORT,
     CAPABILITY_MACOS_QUICK_UNLOCK,
     CAPABILITY_SEND_TEXT,
+    CAPABILITY_SEND_FILE,
 ];
 
 /// Returns `true` when a `ping` response advertises the requested Daemon Capability.
