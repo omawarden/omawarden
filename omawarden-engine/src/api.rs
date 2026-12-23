@@ -189,6 +189,8 @@ pub struct SyncResponse {
     pub collections: Vec<Value>,
     // An empty vault must be explicit before sync can replace the local cache.
     pub ciphers: Vec<Value>,
+    #[serde(default)]
+    pub sends: Vec<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

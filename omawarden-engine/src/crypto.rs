@@ -1,6 +1,8 @@
 use aes::Aes256;
 use argon2::{Algorithm, Argon2, Params, Version};
-pub use base64::engine::general_purpose::STANDARD as BASE64;
+pub use base64::engine::general_purpose::{
+    STANDARD as BASE64, URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD,
+};
 pub use base64::Engine;
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockDecryptMut, KeyIvInit};
@@ -194,6 +196,103 @@ pub fn derive_export_key(
     }
 
     stretch_prk(prk.as_slice())
+}
+
+/// Bitwarden Send seed length (128 bits).
+pub const SEND_SEED_LEN: usize = 16;
+
+/// Bitwarden Send password hash PBKDF2-HMAC-SHA256 iteration count.
+pub const SEND_PASSWORD_PBKDF2_ITERATIONS: u32 = 100_000;
+
+/// Generates a fresh 128-bit random **Send** seed using OS entropy.
+pub fn generate_send_seed() -> Zeroizing<[u8; SEND_SEED_LEN]> {
+    let mut seed = Zeroizing::new([0u8; SEND_SEED_LEN]);
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, seed.as_mut_slice());
+    seed
+}
+
+/// Derives the 64-byte `SymmetricCryptoKey` (`AesCbc256_HmacSha256_B64`) for a Bitwarden **Send**
+/// from its 16-byte `send_seed` via RFC 5869 `HKDF-SHA256(salt="bitwarden-send", info="send")`.
+pub fn derive_send_key(send_seed: &[u8]) -> Result<SymmetricCryptoKey, CryptoError> {
+    if send_seed.len() != SEND_SEED_LEN {
+        return Err(CryptoError::InvalidKeyLength);
+    }
+    let hkdf = Hkdf::<Sha256>::new(Some(b"bitwarden-send"), send_seed);
+    let mut okm = Zeroizing::new([0u8; 64]);
+    hkdf.expand(b"send", okm.as_mut_slice())
+        .map_err(|_| CryptoError::InvalidKeyLength)?;
+
+    let mut enc_key = LockedKey32::new_zeroed();
+    let mut mac_key = LockedKey32::new_zeroed();
+    enc_key.as_mut_slice().copy_from_slice(&okm[..32]);
+    mac_key.as_mut_slice().copy_from_slice(&okm[32..]);
+
+    Ok(SymmetricCryptoKey {
+        enc_key,
+        mac_key: Some(mac_key),
+    })
+}
+
+/// Derives the server-side access-password verification hash for a Bitwarden **Send**:
+/// `Base64(PBKDF2-HMAC-SHA256(password, salt = send_seed, iterations = 100_000, len = 32))`.
+///
+/// The access password never participates in payload encryption.
+pub fn hash_send_password(password: &str, send_seed: &[u8]) -> Result<String, CryptoError> {
+    if send_seed.len() != SEND_SEED_LEN {
+        return Err(CryptoError::InvalidKeyLength);
+    }
+    let mut digest = Zeroizing::new([0u8; 32]);
+    pbkdf2::pbkdf2_hmac::<Sha256>(
+        password.as_bytes(),
+        send_seed,
+        SEND_PASSWORD_PBKDF2_ITERATIONS,
+        digest.as_mut_slice(),
+    );
+    Ok(BASE64.encode(digest.as_slice()))
+}
+
+/// Encrypts a 16-byte `send_seed` under the account `user_key` into `send.key` (`EncString` Type 2).
+pub fn wrap_send_seed(
+    send_seed: &[u8],
+    user_key: &SymmetricCryptoKey,
+) -> Result<String, CryptoError> {
+    if send_seed.len() != SEND_SEED_LEN {
+        return Err(CryptoError::InvalidKeyLength);
+    }
+    user_key.encrypt(send_seed)
+}
+
+/// Decrypts `send.key` under the account `user_key` back into the 16-byte `send_seed`.
+pub fn unwrap_send_seed(
+    enc_key: &str,
+    user_key: &SymmetricCryptoKey,
+) -> Result<Zeroizing<[u8; SEND_SEED_LEN]>, CryptoError> {
+    let enc = EncString::parse(enc_key)?;
+    let plain = Zeroizing::new(enc.decrypt(user_key)?);
+    if plain.len() != SEND_SEED_LEN {
+        return Err(CryptoError::InvalidKeyLength);
+    }
+    let mut seed = Zeroizing::new([0u8; SEND_SEED_LEN]);
+    seed.as_mut_slice().copy_from_slice(plain.as_slice());
+    Ok(seed)
+}
+
+/// Formats the canonical Bitwarden **Send** share URL (`<base_url>/#/send/<accessId>/<seed>`).
+pub fn format_send_share_url(
+    base_url: &str,
+    access_id: &str,
+    send_seed: &[u8],
+) -> Result<String, CryptoError> {
+    if send_seed.len() != SEND_SEED_LEN {
+        return Err(CryptoError::InvalidKeyLength);
+    }
+    let encoded_seed = BASE64_URL_SAFE_NO_PAD.encode(send_seed);
+    Ok(format!(
+        "{}/#/send/{}/{}",
+        base_url.trim_end_matches('/'),
+        access_id,
+        encoded_seed
+    ))
 }
 
 pub fn derive_master_key(
@@ -1337,4 +1436,90 @@ fn test_export_kdf_config_bounds_validation_fail_closed() {
         derive_export_key("pw", "", &ExportKdfConfig::default_pbkdf2()).unwrap_err(),
         CryptoError::InvalidKdfParams
     );
+}
+
+#[test]
+fn test_send_crypto_bitwarden_interop_vectors() {
+    let seed: [u8; 16] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f,
+    ];
+
+    // Independent RFC 5869 HKDF-SHA256(salt="bitwarden-send", ikm=seed, info="send", L=64) vector
+    let send_key = derive_send_key(&seed).expect("16-byte seed must derive 64-byte Send key");
+    let enc_hex: String = send_key
+        .enc_key
+        .as_slice()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mac_hex: String = send_key
+        .mac_key
+        .as_ref()
+        .expect("Send key must include 32-byte MAC key")
+        .as_slice()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        enc_hex,
+        "063a955a1c01b4e1aacb7cd359c919b2cb61041c0c05c94c0eb76fb9a9e144b3"
+    );
+    assert_eq!(
+        mac_hex,
+        "fbeca074de1437a1a2330ad2833138abf3be2561a3a30ae1f33e15e1a2f7ca04"
+    );
+
+    // Reject non-16-byte seeds fail-closed
+    assert_eq!(
+        derive_send_key(&[0u8; 15]).unwrap_err(),
+        CryptoError::InvalidKeyLength
+    );
+    assert_eq!(
+        derive_send_key(&[0u8; 32]).unwrap_err(),
+        CryptoError::InvalidKeyLength
+    );
+
+    // Independent RFC 2898 PBKDF2-HMAC-SHA256("hunter2", seed, 100_000, 32) Base64 vector
+    let pw_hash = hash_send_password("hunter2", &seed).expect("password hash must succeed");
+    assert_eq!(pw_hash, "hE1uCS3vlWo9J3PkHXIb8tlaHY9STZcMp2zSBSigNnk=");
+    assert_eq!(
+        hash_send_password("hunter2", &[0u8; 8]).unwrap_err(),
+        CryptoError::InvalidKeyLength
+    );
+
+    // Wrap/unwrap send_seed with user_key and verify payload encryption round-trip
+    let user_key = SymmetricCryptoKey::from_raw_bytes(&[0x55; 64]).unwrap();
+    let wrapped = wrap_send_seed(&seed, &user_key).expect("wrap_send_seed must succeed");
+    assert!(wrapped.starts_with("2."));
+    let unwrapped = unwrap_send_seed(&wrapped, &user_key).expect("unwrap_send_seed must succeed");
+    assert_eq!(unwrapped.as_slice(), &seed);
+
+    let enc_text = send_key.encrypt(b"top secret text").unwrap();
+    let decrypted = EncString::parse(&enc_text)
+        .unwrap()
+        .decrypt(&send_key)
+        .unwrap();
+    assert_eq!(decrypted, b"top secret text");
+
+    // Reject wrapped key that does not decrypt to 16 bytes
+    let bad_wrapped = user_key.encrypt(&[0xAA; 32]).unwrap();
+    assert_eq!(
+        unwrap_send_seed(&bad_wrapped, &user_key).unwrap_err(),
+        CryptoError::InvalidKeyLength
+    );
+
+    // Share URL fragment uses URL-safe unpadded Base64
+    let share_url = format_send_share_url("https://vault.bitwarden.com/", "acc-123", &seed)
+        .expect("share URL formatting must succeed");
+    assert_eq!(
+        share_url,
+        "https://vault.bitwarden.com/#/send/acc-123/AAECAwQFBgcICQoLDA0ODw"
+    );
+
+    // Generated seed is 16 random bytes
+    let s1 = generate_send_seed();
+    let s2 = generate_send_seed();
+    assert_eq!(s1.len(), 16);
+    assert_ne!(s1.as_slice(), s2.as_slice());
 }

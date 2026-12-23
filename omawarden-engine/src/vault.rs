@@ -1396,6 +1396,7 @@ pub struct VaultManager {
     pub keyring_mgr: KeyringManager,
     pub storage: RwLock<VaultStorage>,
     pub decrypted_items: RwLock<Vec<VaultItem>>,
+    pub decrypted_sends: RwLock<Vec<crate::send::SendItem>>,
     pub user_key: RwLock<Option<SymmetricCryptoKey>>,
     pub is_unlocked: RwLock<bool>,
     /// ADR-0025: user key retained across soft locks so a polkit check can
@@ -1483,6 +1484,7 @@ impl VaultManager {
             keyring_mgr: keyring_mgr.unwrap_or_default(),
             storage: RwLock::new(storage),
             decrypted_items: RwLock::new(Vec::new()),
+            decrypted_sends: RwLock::new(Vec::new()),
             user_key: RwLock::new(None),
             is_unlocked: RwLock::new(false),
             quick_unlock_key: RwLock::new(None),
@@ -1504,6 +1506,44 @@ impl VaultManager {
 
     pub fn is_unlocked(&self) -> bool {
         self.is_unlocked.read().map(|g| *g).unwrap_or(false)
+    }
+
+    pub(crate) fn effective_base_url(&self, storage: &VaultStorage) -> String {
+        let server = if storage.server_url.is_empty() {
+            &self.server_url
+        } else {
+            &storage.server_url
+        };
+        let identity = storage.credential_identity_url(self.identity_url.as_deref());
+        crate::api::EnvironmentUrls::resolve(server, identity).base_url
+    }
+
+    /// Returns safe metadata-only summaries for all decrypted **Send** items.
+    ///
+    /// Returns an error when the **Vault** is locked.
+    pub fn get_send_summaries(&self) -> Result<Vec<crate::send::SendSummary>, String> {
+        if !self.is_unlocked() {
+            return Err("Vault is locked. Unlock it before listing Sends.".to_string());
+        }
+        let sends = self
+            .decrypted_sends
+            .read()
+            .map_err(|_| "Vault state unavailable".to_string())?;
+        Ok(sends.iter().map(crate::send::SendSummary::from).collect())
+    }
+
+    /// Resolves a decrypted **Send** by exact `id`, exact `access_id`, or case-insensitive `name`.
+    ///
+    /// Returns an error when the **Vault** is locked.
+    pub fn resolve_send(&self, target: &str) -> Result<crate::send::SendTargetResolution, String> {
+        if !self.is_unlocked() {
+            return Err("Vault is locked. Unlock it before reading a Send.".to_string());
+        }
+        let sends = self
+            .decrypted_sends
+            .read()
+            .map_err(|_| "Vault state unavailable".to_string())?;
+        Ok(crate::send::resolve_send_target(&sends, target))
     }
 
     /// Which account and lock cycle the vault is in.
@@ -1533,6 +1573,9 @@ impl VaultManager {
         *unlocked = false;
         if let Ok(mut items) = self.decrypted_items.write() {
             items.clear();
+        }
+        if let Ok(mut sends) = self.decrypted_sends.write() {
+            sends.clear();
         }
         if let Ok(mut key) = self.user_key.write() {
             *key = None;
@@ -1666,6 +1709,10 @@ impl VaultManager {
                     .decrypted_items
                     .write()
                     .map_err(|_| "Vault state unavailable")?;
+                let mut sends = self
+                    .decrypted_sends
+                    .write()
+                    .map_err(|_| "Vault state unavailable")?;
                 let mut key = self
                     .user_key
                     .write()
@@ -1692,6 +1739,7 @@ impl VaultManager {
                 self.quick_unlock_epoch
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 items.clear();
+                sends.clear();
                 *key = None;
                 *retained = None;
                 *binding = None;
@@ -1871,6 +1919,8 @@ impl VaultManager {
             &key,
             fresh_storage.enc_private_key.as_deref(),
         );
+        let send_base_url = self.effective_base_url(fresh_storage);
+        let sends = crate::send::decrypt_sync_sends(&fresh_storage.sends, &key, &send_base_url);
         let count = items
             .iter()
             .filter(|item| item.deleted_at.is_none())
@@ -2037,11 +2087,16 @@ impl VaultManager {
                 .decrypted_items
                 .write()
                 .map_err(|_| "Vault state unavailable")?;
+            let mut sends_index = self
+                .decrypted_sends
+                .write()
+                .map_err(|_| "Vault state unavailable")?;
             let mut user_key = self
                 .user_key
                 .write()
                 .map_err(|_| "Vault state unavailable")?;
             *index = items;
+            *sends_index = sends;
             *user_key = Some(key);
             *storage = base.storage;
             *unlocked = true;
@@ -2114,6 +2169,9 @@ impl VaultManager {
             &user_key,
             fresh_storage.enc_private_key.as_deref(),
         );
+        let send_base_url = self.effective_base_url(fresh_storage);
+        let sends =
+            crate::send::decrypt_sync_sends(&fresh_storage.sends, &user_key, &send_base_url);
         let count = items
             .iter()
             .filter(|item| item.deleted_at.is_none())
@@ -2152,6 +2210,10 @@ impl VaultManager {
             .decrypted_items
             .write()
             .map_err(|_| "Vault state unavailable")?;
+        let mut sends_index = self
+            .decrypted_sends
+            .write()
+            .map_err(|_| "Vault state unavailable")?;
         let mut key = self
             .user_key
             .write()
@@ -2172,6 +2234,7 @@ impl VaultManager {
             *binding = fresh_storage.enc_user_key.clone();
         }
         *index = items;
+        *sends_index = sends;
         *key = Some(user_key);
         *storage = base.storage;
         *unlocked = true;

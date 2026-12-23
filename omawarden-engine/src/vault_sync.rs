@@ -72,6 +72,7 @@ impl VaultManager {
             updated.ciphers = response.ciphers;
             updated.folders = response.folders;
             updated.collections = response.collections;
+            updated.sends = response.sends;
             if let Some(orgs) = response
                 .profile
                 .as_ref()
@@ -90,13 +91,16 @@ impl VaultManager {
                 let key = key
                     .as_ref()
                     .ok_or_else(|| CacheCommitError::SessionChanged.to_string())?;
-                IndexUpdate::Replace(decrypt_sync_ciphers_with_context(
+                let base_url = crate::api::EnvironmentUrls::resolve(server, identity).base_url;
+                let items = decrypt_sync_ciphers_with_context(
                     &updated.ciphers,
                     &updated.folders,
                     &updated.organizations,
                     key,
                     updated.enc_private_key.as_deref(),
-                ))
+                );
+                let sends = crate::send::decrypt_sync_sends(&updated.sends, key, &base_url);
+                IndexUpdate::ReplaceWithSends(items, sends)
             } else {
                 // Low-level callers may refresh ciphertext while locked. They
                 // must never populate a plaintext index or unlock the vault.
