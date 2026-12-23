@@ -504,6 +504,7 @@ fn send_list_and_get_end_to_end_with_sync_disambiguation_and_lock_purge() {
     let human_stdout = String::from_utf8_lossy(&list_human.stdout);
     assert!(human_stdout.contains("Deploy Token"));
     assert!(human_stdout.contains("Audit Report"));
+    assert!(human_stdout.contains("expires=2026-12-25T01:00:00Z"));
     assert!(!human_stdout.contains("/#/send/"));
     assert!(!human_stdout.contains("super-secret-deploy-token-999"));
 
@@ -557,9 +558,66 @@ fn send_list_and_get_end_to_end_with_sync_disambiguation_and_lock_purge() {
     assert!(disamb.status.success());
     assert_eq!(String::from_utf8_lossy(&disamb.stdout), "dup secret two\n");
 
-    // 6. Lock purges decrypted Sends; re-unlocking restores from encrypted data.json
+    // 5b. `send get --copy` copies share URL via session-scoped Clipboard Guard
+    let copied_file = env.temp.path().join("copied-clipboard.txt");
+    write_executable(
+        &env.temp.path().join("wl-copy"),
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--clear\" ]; then exit 0; fi\ncat > '{}'\n",
+            copied_file.display()
+        ),
+    );
+    let copy_out = Command::new(env!("CARGO_BIN_EXE_omawarden"))
+        .args(["send", "get", "Deploy Token", "--copy", "--json"])
+        .env_clear()
+        .env("HOME", env.temp.path())
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", env.temp.path().display()),
+        )
+        .env("XDG_RUNTIME_DIR", env.temp.path())
+        .env("OMAWARDEN_DATA_DIR", env.temp.path())
+        .env("OMAWARDEN_CONFIG_DIR", env.temp.path())
+        .env("OMA_KEYRING_PROVIDER", "secret-tool")
+        .env("WAYLAND_DISPLAY", "fixture-wayland")
+        .env("OMA_CLIPBOARD_PROVIDER", "wayland")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run send get --copy");
+    assert!(
+        copy_out.status.success(),
+        "send get --copy failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&copy_out.stdout),
+        String::from_utf8_lossy(&copy_out.stderr)
+    );
+    let copy_val: Value = serde_json::from_slice(&copy_out.stdout).unwrap();
+    assert_eq!(copy_val["ok"], true);
+    assert_eq!(copy_val["copied"], true);
+    assert_eq!(copy_val["field"], "url");
+    assert_eq!(copy_val["timeout"], 30);
+    assert_eq!(
+        fs::read_to_string(&copied_file).unwrap(),
+        expected_url,
+        "Clipboard Guard must receive exact share URL"
+    );
+
+    // 6. Lock purges decrypted Sends; direct daemon IPC fails closed when locked (Rule 9)
     let lock_res = ipc(&env.socket(), json!({ "action": "lock" }));
     assert_eq!(lock_res["ok"], true);
+
+    let direct_locked_list = ipc(&env.socket(), json!({ "action": "send_list" }));
+    assert_eq!(
+        direct_locked_list["ok"], false,
+        "daemon must reject send_list directly when locked: {direct_locked_list}"
+    );
+    let direct_locked_get = ipc(
+        &env.socket(),
+        json!({ "action": "send_get", "target": "acc-unique-1" }),
+    );
+    assert_eq!(
+        direct_locked_get["ok"], false,
+        "daemon must reject send_get directly when locked: {direct_locked_get}"
+    );
 
     let locked_list = env.cli(&["send", "list", "--json"]);
     assert!(!locked_list.status.success());

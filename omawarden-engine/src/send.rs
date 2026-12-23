@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroize;
 
 use crate::crypto::{
     derive_send_key, format_send_share_url, unwrap_send_seed, EncString, SymmetricCryptoKey,
@@ -12,6 +13,12 @@ use crate::crypto::{
 pub struct SendText {
     pub text: String,
     pub hidden: bool,
+}
+
+impl Drop for SendText {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
 }
 
 /// Decrypted file metadata for a File **Send** (`type = 1`).
@@ -53,6 +60,15 @@ pub struct SendItem {
     pub hide_email: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision_date: Option<String>,
+}
+
+impl Drop for SendItem {
+    fn drop(&mut self) {
+        self.share_url.zeroize();
+        if let Some(ref mut notes) = self.notes {
+            notes.zeroize();
+        }
+    }
 }
 
 /// Safe metadata-only summary returned by `send_list` and disambiguation candidates.
@@ -104,9 +120,25 @@ pub enum SendTargetResolution {
     NotFound(String),
 }
 
+fn get_field<'a>(obj: &'a Value, camel: &str, pascal: &str) -> Option<&'a Value> {
+    obj.get(camel).or_else(|| obj.get(pascal))
+}
+
+fn get_obj_field<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    camel: &str,
+    pascal: &str,
+) -> Option<&'a Value> {
+    obj.get(camel).or_else(|| obj.get(pascal))
+}
+
+/// Decrypts an optional Send `EncString` field, enforcing Rule 8 authenticated encryption (`enc_type == 2`).
 fn decrypt_optional_string(raw: Option<&Value>, send_key: &SymmetricCryptoKey) -> Option<String> {
     let enc_str = raw.and_then(Value::as_str).filter(|s| !s.is_empty())?;
     let parsed = EncString::parse(enc_str).ok()?;
+    if parsed.enc_type != 2 {
+        return None;
+    }
     parsed.decrypt_string(send_key).ok()
 }
 
@@ -123,20 +155,11 @@ pub fn decrypt_sync_send(
     user_key: &SymmetricCryptoKey,
     base_url: &str,
 ) -> Option<SendItem> {
-    let id = raw
-        .get("id")
-        .or_else(|| raw.get("Id"))
-        .and_then(Value::as_str)?
+    let id = get_field(raw, "id", "Id")?.as_str()?.to_string();
+    let access_id = get_field(raw, "accessId", "AccessId")?
+        .as_str()?
         .to_string();
-    let access_id = raw
-        .get("accessId")
-        .or_else(|| raw.get("AccessId"))
-        .and_then(Value::as_str)?
-        .to_string();
-    let enc_key = raw
-        .get("key")
-        .or_else(|| raw.get("Key"))
-        .and_then(Value::as_str)?;
+    let enc_key = get_field(raw, "key", "Key")?.as_str()?;
 
     let seed = match unwrap_send_seed(enc_key, user_key) {
         Ok(seed) => seed,
@@ -164,9 +187,7 @@ pub fn decrypt_sync_send(
     };
     let share_url = format_send_share_url(base_url, &access_id, seed.as_slice()).ok()?;
 
-    let send_type = raw
-        .get("type")
-        .or_else(|| raw.get("Type"))
+    let send_type = get_field(raw, "type", "Type")
         .and_then(Value::as_u64)
         .unwrap_or(0) as u32;
     let type_name = match send_type {
@@ -175,22 +196,19 @@ pub fn decrypt_sync_send(
         other => format!("Unknown({other})"),
     };
 
-    let name = decrypt_optional_string(raw.get("name").or_else(|| raw.get("Name")), &send_key)
+    let name = decrypt_optional_string(get_field(raw, "name", "Name"), &send_key)
         .unwrap_or_else(|| "Untitled".to_string());
-    let notes = decrypt_optional_string(raw.get("notes").or_else(|| raw.get("Notes")), &send_key)
+    let notes = decrypt_optional_string(get_field(raw, "notes", "Notes"), &send_key)
         .filter(|s| !s.is_empty());
 
     let text = if send_type == 0 {
-        raw.get("text")
-            .or_else(|| raw.get("Text"))
+        get_field(raw, "text", "Text")
             .and_then(Value::as_object)
             .map(|t| {
                 let decrypted =
-                    decrypt_optional_string(t.get("text").or_else(|| t.get("Text")), &send_key)
+                    decrypt_optional_string(get_obj_field(t, "text", "Text"), &send_key)
                         .unwrap_or_default();
-                let hidden = t
-                    .get("hidden")
-                    .or_else(|| t.get("Hidden"))
+                let hidden = get_obj_field(t, "hidden", "Hidden")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 SendText {
@@ -203,25 +221,18 @@ pub fn decrypt_sync_send(
     };
 
     let file = if send_type == 1 {
-        raw.get("file")
-            .or_else(|| raw.get("File"))
+        get_field(raw, "file", "File")
             .and_then(Value::as_object)
             .map(|f| {
-                let file_id = f
-                    .get("id")
-                    .or_else(|| f.get("Id"))
+                let file_id = get_obj_field(f, "id", "Id")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let file_name = decrypt_optional_string(
-                    f.get("fileName").or_else(|| f.get("FileName")),
-                    &send_key,
-                )
-                .unwrap_or_else(|| "unnamed".to_string());
-                let size = parse_u64_flexible(f.get("size").or_else(|| f.get("Size")));
-                let size_name = f
-                    .get("sizeName")
-                    .or_else(|| f.get("SizeName"))
+                let file_name =
+                    decrypt_optional_string(get_obj_field(f, "fileName", "FileName"), &send_key)
+                        .unwrap_or_else(|| "unnamed".to_string());
+                let size = parse_u64_flexible(get_obj_field(f, "size", "Size"));
+                let size_name = get_obj_field(f, "sizeName", "SizeName")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
                 SendFile {
@@ -235,40 +246,25 @@ pub fn decrypt_sync_send(
         None
     };
 
-    let deletion_date = raw
-        .get("deletionDate")
-        .or_else(|| raw.get("DeletionDate"))
+    let deletion_date = get_field(raw, "deletionDate", "DeletionDate")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let expiration_date = raw
-        .get("expirationDate")
-        .or_else(|| raw.get("ExpirationDate"))
+    let expiration_date = get_field(raw, "expirationDate", "ExpirationDate")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     let access_count =
-        parse_u64_flexible(raw.get("accessCount").or_else(|| raw.get("AccessCount"))).unwrap_or(0);
-    let max_access_count = parse_u64_flexible(
-        raw.get("maxAccessCount")
-            .or_else(|| raw.get("MaxAccessCount")),
-    );
-    let has_password = raw
-        .get("password")
-        .or_else(|| raw.get("Password"))
-        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()));
-    let disabled = raw
-        .get("disabled")
-        .or_else(|| raw.get("Disabled"))
+        parse_u64_flexible(get_field(raw, "accessCount", "AccessCount")).unwrap_or(0);
+    let max_access_count = parse_u64_flexible(get_field(raw, "maxAccessCount", "MaxAccessCount"));
+    let has_password = get_field(raw, "password", "Password")
+        .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()) || v.as_bool() == Some(true));
+    let disabled = get_field(raw, "disabled", "Disabled")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let hide_email = raw
-        .get("hideEmail")
-        .or_else(|| raw.get("HideEmail"))
+    let hide_email = get_field(raw, "hideEmail", "HideEmail")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let revision_date = raw
-        .get("revisionDate")
-        .or_else(|| raw.get("RevisionDate"))
+    let revision_date = get_field(raw, "revisionDate", "RevisionDate")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
 
@@ -345,7 +341,12 @@ pub fn resolve_send_field(send: &SendItem, field: &str) -> Result<(String, bool)
             .text
             .as_ref()
             .map(|t| (t.text.clone(), true))
-            .ok_or_else(|| format!("Send '{}' is not a Text Send and has no text field.", send.name)),
+            .ok_or_else(|| {
+                format!(
+                    "Send '{}' is not a Text Send and has no text field.",
+                    send.name
+                )
+            }),
         "notes" => send
             .notes
             .as_ref()
@@ -358,5 +359,61 @@ pub fn resolve_send_field(send: &SendItem, field: &str) -> Result<(String, bool)
         other => Err(format!(
             "Unsupported Send field '{other}'. Supported fields: url, text, notes, name, id, access_id."
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::wrap_send_seed;
+    use serde_json::json;
+
+    #[test]
+    fn decrypt_sync_send_rejects_unauthenticated_enc_type_0_and_handles_boolean_password() {
+        let user_key = SymmetricCryptoKey::from_raw_bytes(&[0x33; 64]).unwrap();
+        let seed: [u8; 16] = [7; 16];
+        let send_key = derive_send_key(&seed).unwrap();
+        let wrapped_key = wrap_send_seed(&seed, &user_key).unwrap();
+        let enc_name = send_key.encrypt(b"Auth Name").unwrap();
+        let enc_text = send_key.encrypt(b"Auth Text").unwrap();
+
+        // Forge unauthenticated type-0 versions by stripping MAC and changing prefix to "0."
+        let parts: Vec<&str> = enc_text.strip_prefix("2.").unwrap().split('|').collect();
+        let unauth_text = format!("0.{}|{}", parts[0], parts[1]);
+
+        let raw = json!({
+            "id": "send-1",
+            "accessId": "acc-1",
+            "type": 0,
+            "name": enc_name,
+            "key": wrapped_key,
+            "text": { "text": unauth_text, "hidden": false },
+            "deletionDate": "2026-12-30T00:00:00Z",
+            "password": false,
+            "disabled": false,
+            "hideEmail": false
+        });
+
+        let item = decrypt_sync_send(&raw, &user_key, "https://vault.bitwarden.com").unwrap();
+        assert_eq!(item.name, "Auth Name");
+        // Rule 8: unauthenticated type-0 text must NOT be decrypted
+        assert_eq!(item.text.as_ref().unwrap().text, "");
+        // Boolean `false` must not be misclassified as `has_password = true`
+        assert!(!item.has_password);
+
+        // Unauthenticated type-0 send.key must reject the entire Send
+        let key_parts: Vec<&str> = wrapped_key.strip_prefix("2.").unwrap().split('|').collect();
+        let unauth_key = format!("0.{}|{}", key_parts[0], key_parts[1]);
+        let raw_bad_key = json!({
+            "id": "send-2",
+            "accessId": "acc-2",
+            "type": 0,
+            "name": enc_name,
+            "key": unauth_key,
+            "deletionDate": "2026-12-30T00:00:00Z"
+        });
+        assert!(
+            decrypt_sync_send(&raw_bad_key, &user_key, "https://vault.bitwarden.com").is_none()
+        );
     }
 }

@@ -3929,6 +3929,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_soft_lock_purges_decrypted_sends_and_quick_unlock_restores() {
+        let _env = crate::test_support::TestEnv::isolated();
+        let dir = tempfile::tempdir().unwrap();
+        let vault = seeded_vault(dir.path(), "master-pw");
+
+        // Seed an encrypted Send into storage using the vault's user key
+        vault.unlock("master-pw").unwrap();
+        let user_key = vault.user_key.read().unwrap().clone().unwrap();
+        let seed: [u8; 16] = [9; 16];
+        let send_key = crate::crypto::derive_send_key(&seed).unwrap();
+        let wrapped_key = crate::crypto::wrap_send_seed(&seed, &user_key).unwrap();
+        let raw_send = serde_json::json!({
+            "id": "soft-lock-send-1",
+            "accessId": "acc-soft-1",
+            "type": 0,
+            "name": send_key.encrypt(b"Soft Lock Send").unwrap(),
+            "key": wrapped_key,
+            "text": {
+                "text": send_key.encrypt(b"soft lock secret").unwrap(),
+                "hidden": false
+            },
+            "deletionDate": "2026-12-30T00:00:00Z",
+            "disabled": false,
+            "hideEmail": false
+        });
+        let mut persisted = vault.storage_mgr.load();
+        persisted.sends = vec![raw_send];
+        vault.storage_mgr.save(&persisted).unwrap();
+        vault.hard_lock();
+
+        // Unlock populates decrypted_sends
+        vault.unlock("master-pw").unwrap();
+        assert_eq!(vault.get_send_summaries().unwrap().len(), 1);
+        assert_eq!(vault.decrypted_sends.read().unwrap().len(), 1);
+
+        // Soft lock purges decrypted_sends while retaining quick-unlock key
+        assert!(vault.soft_lock());
+        assert!(vault.decrypted_sends.read().unwrap().is_empty());
+        assert!(vault.get_send_summaries().is_err());
+
+        // Quick unlock restores decrypted_sends from encrypted storage
+        vault.quick_unlock_restore().unwrap();
+        let summaries = vault.get_send_summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].name, "Soft Lock Send");
+
+        // Hard lock purges decrypted_sends again
+        vault.hard_lock();
+        assert!(vault.decrypted_sends.read().unwrap().is_empty());
+    }
+
+    #[test]
     fn test_plain_lock_wipes_quick_unlock_slot() {
         let _env = crate::test_support::TestEnv::isolated();
         let dir = tempfile::tempdir().unwrap();

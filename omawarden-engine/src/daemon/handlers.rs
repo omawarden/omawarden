@@ -739,6 +739,7 @@ pub fn handle_client_with_peer(
                 Ok(crate::send::SendTargetResolution::Exact(send)) => json!({
                     "ok": true,
                     "send": send,
+                    "lock_generation": session.map(|s| s.generation),
                 }),
                 Ok(crate::send::SendTargetResolution::Ambiguous(candidates)) => {
                     let ids: Vec<&str> = candidates.iter().map(|c| c.id.as_str()).collect();

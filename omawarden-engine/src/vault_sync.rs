@@ -91,7 +91,7 @@ impl VaultManager {
                 let key = key
                     .as_ref()
                     .ok_or_else(|| CacheCommitError::SessionChanged.to_string())?;
-                let base_url = crate::api::EnvironmentUrls::resolve(server, identity).base_url;
+                let base_url = self.effective_base_url(&updated);
                 let items = decrypt_sync_ciphers_with_context(
                     &updated.ciphers,
                     &updated.folders,

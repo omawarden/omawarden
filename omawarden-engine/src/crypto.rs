@@ -263,11 +263,16 @@ pub fn wrap_send_seed(
 }
 
 /// Decrypts `send.key` under the account `user_key` back into the 16-byte `send_seed`.
+///
+/// Enforces Rule 8 authenticated encryption (`enc_type == 2`, AesCbc256_HmacSha256_B64).
 pub fn unwrap_send_seed(
     enc_key: &str,
     user_key: &SymmetricCryptoKey,
 ) -> Result<Zeroizing<[u8; SEND_SEED_LEN]>, CryptoError> {
     let enc = EncString::parse(enc_key)?;
+    if enc.enc_type != 2 {
+        return Err(CryptoError::UnsupportedCipherType(enc.enc_type));
+    }
     let plain = Zeroizing::new(enc.decrypt(user_key)?);
     if plain.len() != SEND_SEED_LEN {
         return Err(CryptoError::InvalidKeyLength);
@@ -1507,6 +1512,38 @@ fn test_send_crypto_bitwarden_interop_vectors() {
     assert_eq!(
         unwrap_send_seed(&bad_wrapped, &user_key).unwrap_err(),
         CryptoError::InvalidKeyLength
+    );
+
+    // Rule 8: reject unauthenticated enc_type == 0, tampered ciphertext, and corrupted MAC
+    let parts: Vec<&str> = wrapped.strip_prefix("2.").unwrap().split('|').collect();
+    let unauth_wrapped = format!("0.{}|{}", parts[0], parts[1]);
+    assert_eq!(
+        unwrap_send_seed(&unauth_wrapped, &user_key).unwrap_err(),
+        CryptoError::UnsupportedCipherType(0)
+    );
+    let mut bad_mac_bytes = BASE64.decode(parts[2]).unwrap();
+    bad_mac_bytes[0] ^= 0xFF;
+    let bad_mac_wrapped = format!(
+        "2.{}|{}|{}",
+        parts[0],
+        parts[1],
+        BASE64.encode(bad_mac_bytes)
+    );
+    assert_eq!(
+        unwrap_send_seed(&bad_mac_wrapped, &user_key).unwrap_err(),
+        CryptoError::MacMismatch
+    );
+    let mut bad_ct_bytes = BASE64.decode(parts[1]).unwrap();
+    bad_ct_bytes[0] ^= 0xFF;
+    let bad_ct_wrapped = format!(
+        "2.{}|{}|{}",
+        parts[0],
+        BASE64.encode(bad_ct_bytes),
+        parts[2]
+    );
+    assert_eq!(
+        unwrap_send_seed(&bad_ct_wrapped, &user_key).unwrap_err(),
+        CryptoError::MacMismatch
     );
 
     // Share URL fragment uses URL-safe unpadded Base64

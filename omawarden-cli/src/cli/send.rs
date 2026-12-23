@@ -49,6 +49,15 @@ pub(crate) enum SendAction {
     },
 }
 
+struct SendGetArgs<'a> {
+    target: &'a str,
+    field: Option<&'a str>,
+    url: bool,
+    reveal: bool,
+    copy: bool,
+    json_mode: bool,
+}
+
 fn emit_send_error(json_mode: bool, error: &str, candidates: Option<&[Value]>) -> ExitCode {
     if json_mode {
         let payload = match candidates {
@@ -78,7 +87,11 @@ fn emit_send_error(json_mode: bool, error: &str, candidates: Option<&[Value]>) -
     ExitCode::FAILURE
 }
 
-fn ensure_unlocked_send_daemon(json_mode: bool) -> Result<(), ExitCode> {
+fn dispatch_send_request(
+    req: &Value,
+    json_mode: bool,
+    default_error: &str,
+) -> Result<Value, ExitCode> {
     let ping = ensure_daemon_capability(CAPABILITY_SEND_TEXT)
         .map_err(|err| emit_send_error(json_mode, &err, None))?;
     if ping["unlocked"] != true {
@@ -88,7 +101,39 @@ fn ensure_unlocked_send_daemon(json_mode: bool) -> Result<(), ExitCode> {
             None,
         ));
     }
-    Ok(())
+
+    let reply = match dispatch_daemon_request(req) {
+        Ok(r) => r,
+        Err(DispatchError::IncompatibleProtocol { .. }) => {
+            return Err(emit_send_error(
+                json_mode,
+                "Daemon protocol version is incompatible with this client.",
+                None,
+            ));
+        }
+        Err(e) => {
+            return Err(emit_send_error(
+                json_mode,
+                &format!("Daemon request failed: {e}"),
+                None,
+            ));
+        }
+    };
+
+    if reply["ok"] != true {
+        let err = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or(default_error);
+        let candidates = reply.get("candidates").and_then(Value::as_array);
+        return Err(emit_send_error(
+            json_mode,
+            err,
+            candidates.map(Vec::as_slice),
+        ));
+    }
+
+    Ok(reply)
 }
 
 fn render_send_summary_card(send: &SendItem, redact_sensitive: bool) -> String {
@@ -143,31 +188,14 @@ fn render_send_summary_card(send: &SendItem, redact_sensitive: bool) -> String {
 }
 
 fn handle_send_list(json_mode: bool) -> ExitCode {
-    if let Err(code) = ensure_unlocked_send_daemon(json_mode) {
-        return code;
-    }
-
-    let reply = match dispatch_daemon_request(&json!({ "action": "send_list" })) {
+    let reply = match dispatch_send_request(
+        &json!({ "action": "send_list" }),
+        json_mode,
+        "Failed to list Sends.",
+    ) {
         Ok(r) => r,
-        Err(DispatchError::IncompatibleProtocol { .. }) => {
-            return emit_send_error(
-                json_mode,
-                "Daemon protocol version is incompatible with this client.",
-                None,
-            );
-        }
-        Err(e) => {
-            return emit_send_error(json_mode, &format!("Daemon request failed: {e}"), None);
-        }
+        Err(code) => return code,
     };
-
-    if reply["ok"] != true {
-        let err = reply
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("Failed to list Sends.");
-        return emit_send_error(json_mode, err, None);
-    }
 
     let sends: Vec<SendSummary> = match serde_json::from_value(reply["sends"].clone()) {
         Ok(list) => list,
@@ -202,6 +230,10 @@ fn handle_send_list(json_mode: bool) -> ExitCode {
             Some(max) => format!("{}/{max}", send.access_count),
             None => format!("{}", send.access_count),
         };
+        let exp_str = match send.expiration_date.as_deref() {
+            Some(exp) if !exp.is_empty() => format!("  expires={exp}"),
+            _ => String::new(),
+        };
         let mut flags = Vec::new();
         if send.has_password {
             flags.push("password");
@@ -215,92 +247,91 @@ fn handle_send_list(json_mode: bool) -> ExitCode {
             format!(" [{}]", flags.join(", "))
         };
         println!(
-            "{}  {}  ({})  deletes={}  accesses={}{}",
-            send.id, send.name, send.type_name, send.deletion_date, accesses, flag_str
+            "{}  {}  ({})  deletes={}{}  accesses={}{}",
+            send.id, send.name, send.type_name, send.deletion_date, exp_str, accesses, flag_str
         );
     }
     ExitCode::SUCCESS
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_send_get(
-    target: &str,
-    field: Option<&str>,
-    url: bool,
-    reveal: bool,
-    copy: bool,
-    json_mode: bool,
-    cfg: &Config,
-) -> ExitCode {
+fn handle_send_get(args: SendGetArgs<'_>, cfg: &Config) -> ExitCode {
     let stdout_is_tty = std::io::stdout().is_terminal();
 
     // Full JSON output contains text, notes, and share_url; require --reveal on TTY unless
     // --field/--url/--copy narrows or redirects output.
-    if json_mode && stdout_is_tty && !reveal && !copy && !url && field.is_none() {
+    if args.json_mode
+        && stdout_is_tty
+        && !args.reveal
+        && !args.copy
+        && !args.url
+        && args.field.is_none()
+    {
         return emit_send_error(true, TTY_REVEAL_HINT, None);
     }
 
-    if let Err(code) = ensure_unlocked_send_daemon(json_mode) {
-        return code;
-    }
-
-    let reply = match dispatch_daemon_request(&json!({
-        "action": "send_get",
-        "target": target,
-    })) {
+    let reply = match dispatch_send_request(
+        &json!({
+            "action": "send_get",
+            "target": args.target,
+        }),
+        args.json_mode,
+        "Failed to retrieve Send.",
+    ) {
         Ok(r) => r,
-        Err(DispatchError::IncompatibleProtocol { .. }) => {
-            return emit_send_error(
-                json_mode,
-                "Daemon protocol version is incompatible with this client.",
-                None,
-            );
-        }
-        Err(e) => {
-            return emit_send_error(json_mode, &format!("Daemon request failed: {e}"), None);
-        }
+        Err(code) => return code,
     };
 
-    if reply["ok"] != true {
-        let err = reply
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("Failed to retrieve Send.");
-        let candidates = reply.get("candidates").and_then(Value::as_array);
-        return emit_send_error(json_mode, err, candidates.map(Vec::as_slice));
-    }
-
+    let lock_generation = reply.get("lock_generation").and_then(Value::as_u64);
     let send: SendItem = match serde_json::from_value(reply["send"].clone()) {
         Ok(s) => s,
         Err(e) => {
             return emit_send_error(
-                json_mode,
+                args.json_mode,
                 &format!("Failed to parse Send payload: {e}"),
                 None,
             );
         }
     };
 
-    if copy {
-        let copy_field = if url { "url" } else { field.unwrap_or("url") };
+    if args.copy {
+        let copy_field = if args.url {
+            "url"
+        } else {
+            args.field.unwrap_or("url")
+        };
         let (value, sensitive) = match resolve_send_field(&send, copy_field) {
             Ok(v) => v,
-            Err(err) => return emit_send_error(json_mode, &err, None),
+            Err(err) => return emit_send_error(args.json_mode, &err, None),
         };
         let guard = ClipboardGuard::default();
         if !guard.is_available() {
             let err_msg = guard
                 .unavailable_reason()
                 .unwrap_or_else(|| "Clipboard utility not found.".to_string());
-            return emit_send_error(json_mode, &err_msg, None);
+            return emit_send_error(args.json_mode, &err_msg, None);
         }
         let timeout_secs = cfg.clipboard_clear_seconds;
-        let ok = guard.copy(&value, sensitive, timeout_secs);
+        let ok = if sensitive {
+            let Some(generation) = lock_generation else {
+                return emit_send_error(
+                    args.json_mode,
+                    "Vault session lock generation unavailable for secure clipboard copy.",
+                    None,
+                );
+            };
+            guard.copy_in_session(&value, true, timeout_secs, generation)
+        } else {
+            guard.copy(&value, false, timeout_secs)
+        };
         if !ok {
-            return emit_send_error(json_mode, "Failed to copy Send field to clipboard.", None);
+            return emit_send_error(
+                args.json_mode,
+                "Failed to copy Send field to clipboard.",
+                None,
+            );
         }
         let effective_timeout = if sensitive { timeout_secs } else { 0 };
-        if json_mode {
+        if args.json_mode {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -324,16 +355,16 @@ fn handle_send_get(
         return ExitCode::SUCCESS;
     }
 
-    let selected_field = if url { Some("url") } else { field };
+    let selected_field = if args.url { Some("url") } else { args.field };
     if let Some(sel) = selected_field {
         let (value, sensitive) = match resolve_send_field(&send, sel) {
             Ok(v) => v,
-            Err(err) => return emit_send_error(json_mode, &err, None),
+            Err(err) => return emit_send_error(args.json_mode, &err, None),
         };
-        if sensitive && stdout_is_tty && !reveal && !url {
-            return emit_send_error(json_mode, TTY_REVEAL_HINT, None);
+        if sensitive && stdout_is_tty && !args.reveal && !args.url {
+            return emit_send_error(args.json_mode, TTY_REVEAL_HINT, None);
         }
-        if json_mode {
+        if args.json_mode {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -355,7 +386,7 @@ fn handle_send_get(
         return ExitCode::SUCCESS;
     }
 
-    if json_mode {
+    if args.json_mode {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -367,7 +398,7 @@ fn handle_send_get(
     } else {
         println!(
             "{}",
-            render_send_summary_card(&send, stdout_is_tty && !reveal)
+            render_send_summary_card(&send, stdout_is_tty && !args.reveal)
         );
     }
     ExitCode::SUCCESS
@@ -383,6 +414,16 @@ pub(crate) fn run(action: SendAction, cfg: &Config) -> ExitCode {
             reveal,
             copy,
             json,
-        } => handle_send_get(&target, field.as_deref(), url, reveal, copy, json, cfg),
+        } => handle_send_get(
+            SendGetArgs {
+                target: &target,
+                field: field.as_deref(),
+                url,
+                reveal,
+                copy,
+                json_mode: json,
+            },
+            cfg,
+        ),
     }
 }
