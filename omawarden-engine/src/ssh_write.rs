@@ -11,6 +11,7 @@ use zeroize::ZeroizeOnDrop;
 
 pub(crate) enum WriteError {
     Rejected(String),
+    Conflict(String),
     Unknown,
 }
 
@@ -18,6 +19,7 @@ impl WriteError {
     pub(crate) fn response(self) -> Value {
         match self {
             Self::Rejected(reason) => json!({"ok": false, "outcome": "rejected", "error": reason}),
+            Self::Conflict(reason) => json!({"ok": false, "outcome": "conflict", "error": reason}),
             Self::Unknown => {
                 json!({"ok": false, "outcome": "unknown", "error": "Could not confirm the write. Sync the vault before trying again."})
             }

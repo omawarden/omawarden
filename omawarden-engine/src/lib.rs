@@ -39,6 +39,8 @@ mod lock_epoch;
 pub mod locked;
 pub mod logging;
 pub mod polkit;
+pub mod send;
+mod send_write;
 pub mod ssh;
 pub mod ssh_agent;
 mod ssh_write;

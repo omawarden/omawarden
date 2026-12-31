@@ -175,6 +175,9 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 /// Capability identifier for the `vault_get` Daemon Protocol action (ADR-0037).
 pub const CAPABILITY_VAULT_GET: &str = "vault_get";
 
+/// Supports the `expected_revision` precondition on `cipher_update`.
+pub const CAPABILITY_CIPHER_UPDATE_EXPECTED_REVISION: &str = "cipher_update_expected_revision";
+
 /// Capability identifier for Organization & Collection write operations and
 /// permission-aware discovery (`org_list`, `/partial`, create/edit/delete/share/collections) (ADR-0038).
 pub const CAPABILITY_ORG_WRITE: &str = "org_write";
@@ -199,6 +202,13 @@ pub const CAPABILITY_VAULT_EXPORT_IMPORT: &str = "vault_export_import";
 /// with macOS suspend/screen-lock lifecycle parity (ADR-0043).
 pub const CAPABILITY_MACOS_QUICK_UNLOCK: &str = "macos_quick_unlock";
 
+/// Capability identifier for **Bitwarden Send** Text Send operations (`send_list`, `send_get`,
+/// and Phase A Text Send mutations) (ADR-0037).
+pub const CAPABILITY_SEND_TEXT: &str = "send_text";
+
+/// Capability identifier for **Bitwarden Send** Phase B File Send (`file/v2`) creation (ADR-0037).
+pub const CAPABILITY_SEND_FILE: &str = "send_file";
+
 /// Authoritative list of fine-grained local Daemon Protocol capabilities advertised
 /// in `ping.capabilities` (ADR-0037).
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -207,12 +217,15 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     "folder_crud",
     "login_totp_uri_match",
     CAPABILITY_VAULT_GET,
+    CAPABILITY_CIPHER_UPDATE_EXPECTED_REVISION,
     CAPABILITY_ORG_WRITE,
     CAPABILITY_ATTACHMENT_UPLOAD,
     CAPABILITY_ATTACHMENT_DELETE,
     CAPABILITY_ATTACHMENT_DOWNLOAD,
     CAPABILITY_VAULT_EXPORT_IMPORT,
     CAPABILITY_MACOS_QUICK_UNLOCK,
+    CAPABILITY_SEND_TEXT,
+    CAPABILITY_SEND_FILE,
 ];
 
 /// Returns `true` when a `ping` response advertises the requested Daemon Capability.

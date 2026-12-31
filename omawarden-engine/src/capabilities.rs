@@ -263,6 +263,7 @@ pub fn evaluate_matrix(
             Some(true) => FeatureStatus::Supported,
             Some(false) => FeatureStatus::Disabled,
             None if spec.name == "ssh-key-vault-item" => default_ssh_key_status(&identity, flavor),
+            None if spec.name == "bitwarden-send" => FeatureStatus::Supported,
             None => FeatureStatus::Disabled,
         };
 
@@ -350,13 +351,24 @@ pub fn load_cached_capabilities_for(
         return None;
     }
     let data = fs::read_to_string(&path).ok()?;
-    let caps: ServerCapabilities = serde_json::from_str(&data).ok()?;
+    let mut caps: ServerCapabilities = serde_json::from_str(&data).ok()?;
 
     if let Some(expected) = expected_server_url {
         if canonical_api_base(&caps.server_url) != canonical_api_base(expected) {
             return None;
         }
     }
+
+    // Re-evaluate matrix from cached server identity + raw feature_states so engine
+    // upgrades that refine matrix defaults (e.g. bitwarden-send) take effect without
+    // requiring a manual `server capabilities --refresh`.
+    let identity = ServerIdentity {
+        server_url: Some(&caps.server_url),
+        server_name: caps.server_name.as_deref(),
+        server_vendor_version: caps.server_vendor_version.as_deref(),
+        server_version: caps.server_version.as_deref(),
+    };
+    caps.matrix = evaluate_matrix(identity, &caps.feature_states);
 
     Some(caps)
 }
@@ -963,5 +975,39 @@ mod tests {
         assert_eq!(caps.server_name, None);
         assert_eq!(caps.server_vendor_version, None);
         assert_eq!(caps.server_version.as_deref(), Some("2026.1.0"));
+    }
+
+    #[test]
+    fn test_stale_cached_matrix_reevaluates_bitwarden_send_default_on_load() {
+        let mut env = crate::test_support::TestEnv::isolated();
+        let temp = tempfile::tempdir().unwrap();
+        env.set_var("OMAWARDEN_DATA_DIR", temp.path());
+
+        // Simulate a stale server_capabilities.json written by 0.21.0 where bitwarden-send
+        // was absent from feature_states but baked into `matrix` as `disabled`.
+        let stale = r#"{
+            "server_url": "https://vault.bitwarden.com",
+            "server_version": "2026.1.0",
+            "cached_at": "2026-12-20T00:00:00Z",
+            "feature_states": {},
+            "matrix": [
+                {
+                    "name": "bitwarden-send",
+                    "category": "optional",
+                    "status": "disabled",
+                    "description": "Bitwarden Send ephemeral transmission"
+                }
+            ]
+        }"#;
+        fs::write(temp.path().join(DEFAULT_CAPABILITIES_FILENAME), stale).unwrap();
+
+        let loaded = load_cached_capabilities_for(Some("https://vault.bitwarden.com"))
+            .expect("cached capabilities must load");
+        let send_eval = loaded
+            .matrix
+            .iter()
+            .find(|m| m.name == "bitwarden-send")
+            .expect("bitwarden-send must be present");
+        assert_eq!(send_eval.status, FeatureStatus::Supported);
     }
 }

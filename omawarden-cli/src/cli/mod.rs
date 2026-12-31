@@ -11,6 +11,7 @@ mod generate;
 mod hook;
 mod io;
 mod org;
+mod send;
 mod server;
 mod ssh_agent;
 mod ssh_key;
@@ -29,6 +30,7 @@ use config::ConfigAction;
 use folder::FolderAction;
 use hook::HookAction;
 use org::OrgAction;
+use send::SendAction;
 use server::ServerAction;
 use ssh_agent::SshAgentAction;
 use ssh_key::SshKeyAction;
@@ -87,6 +89,11 @@ enum Commands {
     Org {
         #[command(subcommand)]
         action: OrgAction,
+    },
+    #[command(about = "Manage Bitwarden Sends (list, get, create, edit, remove-password, delete)")]
+    Send {
+        #[command(subcommand)]
+        action: SendAction,
     },
     #[command(about = "Clipboard operations (copy vault item field, pipe stdin, or clear)")]
     Copy {
@@ -311,6 +318,7 @@ pub(crate) fn run() -> ExitCode {
         Commands::Hook { action } => hook::run(action),
         Commands::Vault { action } => vault::run(action, &cfg),
         Commands::Org { action } => org::run(action),
+        Commands::Send { action } => send::run(action, &cfg),
         Commands::Folder { action } => folder::run(action),
         Commands::Copy {
             query,

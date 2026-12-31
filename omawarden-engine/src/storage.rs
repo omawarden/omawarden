@@ -41,6 +41,8 @@ pub struct VaultStorage {
     pub collections: Vec<Value>,
     #[serde(default)]
     pub ciphers: Vec<Value>,
+    #[serde(default)]
+    pub sends: Vec<Value>,
 }
 
 impl VaultStorage {

@@ -11,8 +11,11 @@ pub(crate) struct CacheSession {
 
 pub(crate) enum IndexUpdate {
     Replace(Vec<VaultItem>),
+    FullSync(Option<(Vec<VaultItem>, Vec<crate::send::SendItem>)>),
     Upsert(Box<VaultItem>),
     Remove(String),
+    UpsertSend(Box<crate::send::SendItem>),
+    RemoveSend(String),
     CiphertextOnly,
 }
 
@@ -95,17 +98,39 @@ impl VaultManager {
             .decrypted_items
             .write()
             .map_err(|_| CacheCommitError::Unavailable)?;
+        let mut sends = self
+            .decrypted_sends
+            .write()
+            .map_err(|_| CacheCommitError::Unavailable)?;
         staged
             .persist(&self.storage_mgr.file_path)
             .map_err(|e| e.error)?;
         match index {
             IndexUpdate::Replace(replacement) => *items = replacement,
+            IndexUpdate::FullSync(plaintext) => {
+                if let Some((replacement_items, replacement_sends)) = plaintext {
+                    *items = replacement_items;
+                    *sends = replacement_sends;
+                }
+                // The validated write epoch and held account guard exclude any
+                // newer receipt that this snapshot did not have a chance to see.
+                if let Ok(mut updates) = self.cipher_updates.lock() {
+                    updates.reconcile(&updated);
+                }
+            }
             IndexUpdate::Upsert(item) => {
                 items.retain(|cached| cached.id != item.id);
                 items.push(*item);
             }
             IndexUpdate::Remove(id) => {
                 items.retain(|cached| cached.id != id);
+            }
+            IndexUpdate::UpsertSend(send) => {
+                sends.retain(|cached| cached.id != send.id);
+                sends.push(*send);
+            }
+            IndexUpdate::RemoveSend(id) => {
+                sends.retain(|cached| cached.id != id);
             }
             IndexUpdate::CiphertextOnly => {}
         }

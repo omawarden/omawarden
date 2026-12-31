@@ -72,6 +72,7 @@ impl VaultManager {
             updated.ciphers = response.ciphers;
             updated.folders = response.folders;
             updated.collections = response.collections;
+            updated.sends = response.sends;
             if let Some(orgs) = response
                 .profile
                 .as_ref()
@@ -82,7 +83,7 @@ impl VaultManager {
             }
             updated.last_sync = Some(chrono::Utc::now().to_rfc3339());
             let count = updated.ciphers.len();
-            let index = if session.unlocked {
+            let plaintext = if session.unlocked {
                 let key = self
                     .user_key
                     .read()
@@ -90,19 +91,22 @@ impl VaultManager {
                 let key = key
                     .as_ref()
                     .ok_or_else(|| CacheCommitError::SessionChanged.to_string())?;
-                IndexUpdate::Replace(decrypt_sync_ciphers_with_context(
+                let base_url = self.effective_base_url(&updated);
+                let items = decrypt_sync_ciphers_with_context(
                     &updated.ciphers,
                     &updated.folders,
                     &updated.organizations,
                     key,
                     updated.enc_private_key.as_deref(),
-                ))
+                );
+                let sends = crate::send::decrypt_sync_sends(&updated.sends, key, &base_url);
+                Some((items, sends))
             } else {
                 // Low-level callers may refresh ciphertext while locked. They
                 // must never populate a plaintext index or unlock the vault.
-                IndexUpdate::CiphertextOnly
+                None
             };
-            match self.commit_cache(&base, updated, index, session) {
+            match self.commit_cache(&base, updated, IndexUpdate::FullSync(plaintext), session) {
                 Ok(()) => return Ok(count),
                 Err(CacheCommitError::Conflict) if attempt == 0 => continue,
                 Err(error) => return Err(error.to_string()),

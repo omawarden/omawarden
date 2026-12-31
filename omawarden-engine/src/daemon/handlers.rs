@@ -145,6 +145,8 @@ pub fn handle_client_with_peer(
             | "attachment_download"
             | "folder_list"
             | "org_list"
+            | "send_list"
+            | "send_get"
     ) || (action == "totp"
         && (req.get("query").is_some() || req.get("id").is_some()));
     let is_privileged = reads_plaintext
@@ -166,6 +168,10 @@ pub fn handle_client_with_peer(
                 | "folder_resolve"
                 | "attachment_upload"
                 | "attachment_delete"
+                | "send_create"
+                | "send_edit"
+                | "send_remove_password"
+                | "send_delete"
                 | "sync"
         )
         || ((action == "stop" || action == "set_auto_lock") && is_unlocked);
@@ -724,6 +730,70 @@ pub fn handle_client_with_peer(
                 Err(err) => json!({ "ok": false, "error": err }),
             }
         }
+        "send_list" => match state.vault_mgr.get_send_summaries() {
+            Ok(sends) => json!({
+                "ok": true,
+                "sends": sends,
+            }),
+            Err(err) => json!({ "ok": false, "error": err }),
+        },
+        "send_get" => {
+            let target = req.get("target").and_then(Value::as_str).unwrap_or("");
+            match state.vault_mgr.resolve_send(target) {
+                Ok(crate::send::SendTargetResolution::Exact(send)) => json!({
+                    "ok": true,
+                    "send": send,
+                    "lock_generation": session.map(|s| s.generation),
+                }),
+                Ok(crate::send::SendTargetResolution::Ambiguous(candidates)) => {
+                    let ids: Vec<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
+                    json!({
+                        "ok": false,
+                        "ambiguous": true,
+                        "candidates": candidates,
+                        "error": format!(
+                            "Multiple Sends matched '{}': [{}]. Specify by ID or access_id.",
+                            target,
+                            ids.join(", ")
+                        ),
+                    })
+                }
+                Ok(crate::send::SendTargetResolution::NotFound(err)) => {
+                    json!({ "ok": false, "error": err })
+                }
+                Err(err) => json!({ "ok": false, "error": err }),
+            }
+        }
+        "send_create" => {
+            let res = if req.get("file_path").is_some_and(|v| !v.is_null()) {
+                state
+                    .vault_mgr
+                    .create_file_send(&req, client_context.as_ref())
+            } else {
+                state
+                    .vault_mgr
+                    .create_text_send(&req, client_context.as_ref())
+            };
+            match res {
+                Ok(receipt) => receipt,
+                Err(error) => error.response(),
+            }
+        }
+        "send_edit" => match state.vault_mgr.edit_send(&req, client_context.as_ref()) {
+            Ok(receipt) => receipt,
+            Err(error) => error.response(),
+        },
+        "send_remove_password" => match state
+            .vault_mgr
+            .remove_send_password(&req, client_context.as_ref())
+        {
+            Ok(receipt) => receipt,
+            Err(error) => error.response(),
+        },
+        "send_delete" => match state.vault_mgr.delete_send(&req, client_context.as_ref()) {
+            Ok(receipt) => receipt,
+            Err(error) => error.response(),
+        },
         "vault_export" => {
             let format_raw = req
                 .get("format")
