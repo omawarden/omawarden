@@ -538,7 +538,8 @@ pub(crate) fn resolve_attachment_cipher_key(
         }
         let org_key = crate::cipher_write::resolve_org_key(storage, user_key, oid).map_err(
             |err| match err {
-                crate::ssh_write::WriteError::Rejected(msg) => msg,
+                crate::ssh_write::WriteError::Rejected(msg)
+                | crate::ssh_write::WriteError::Conflict(msg) => msg,
                 crate::ssh_write::WriteError::Unknown => {
                     format!("Could not resolve encryption key for Organization '{oid}'.")
                 }

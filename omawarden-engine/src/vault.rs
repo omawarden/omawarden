@@ -1,9 +1,10 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use crate::api::{decrypt_sync_ciphers_with_context, ApiError, BitwardenApiClient, ClientContext};
+use crate::cipher_write::CipherUpdates;
 use crate::crypto::{
     parse_rsa_private_key_der, parse_symmetric_key_from_decrypted_bytes, EncString,
     SymmetricCryptoKey,
@@ -1421,6 +1422,7 @@ pub struct VaultManager {
     /// commit section (which re-checks the epoch under the guard), making
     /// wipe-vs-restore mutually exclusive at the commit point.
     pub restore_guard: std::sync::Mutex<()>,
+    pub(crate) cipher_updates: Mutex<CipherUpdates>,
     /// Tests that assert epoch transitions run concurrently with tests that
     /// lock other vaults. Pin their epoch file to a private directory instead
     /// of sharing the process-wide runtime directory.
@@ -1493,6 +1495,7 @@ impl VaultManager {
             lock_generation: std::sync::atomic::AtomicU64::new(rand::random::<u64>() >> 1),
             quick_unlock_user_key_wrap: RwLock::new(None),
             restore_guard: std::sync::Mutex::new(()),
+            cipher_updates: Mutex::default(),
             #[cfg(test)]
             lock_epoch_dir: None,
             #[cfg(test)]
@@ -1744,6 +1747,9 @@ impl VaultManager {
                 *retained = None;
                 *binding = None;
                 *storage = replacement;
+                if let Ok(mut updates) = self.cipher_updates.lock() {
+                    updates.clear_pending();
+                }
             }
             reset_session();
             self.unlock_context()

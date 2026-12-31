@@ -2404,6 +2404,16 @@ pub fn decrypt_sync_ciphers(ciphers: &[Value], user_key: &SymmetricCryptoKey) ->
     decrypt_sync_ciphers_with_context(ciphers, &[], &[], user_key, None)
 }
 
+/// The server revision exposed as `VaultItem.updated_at` in daemon reads.
+pub(crate) fn cipher_revision_date(cipher: &Value) -> Option<&str> {
+    cipher
+        .get("revisionDate")
+        .or_else(|| cipher.get("revision_date"))
+        .or_else(|| cipher.get("updated_at"))
+        .and_then(Value::as_str)
+        .filter(|revision| !revision.trim().is_empty())
+}
+
 pub fn decrypt_sync_ciphers_with_context(
     ciphers: &[Value],
     folders: &[Value],
@@ -2497,12 +2507,7 @@ pub fn decrypt_sync_ciphers_with_context(
             .or_else(|| c.get("created_at"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let updated_at = c
-            .get("revisionDate")
-            .or_else(|| c.get("revision_date"))
-            .or_else(|| c.get("updated_at"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let updated_at = cipher_revision_date(c).map(str::to_owned);
 
         // Folder metadata
         let folder_id = c

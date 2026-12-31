@@ -11,7 +11,7 @@ pub(crate) struct CacheSession {
 
 pub(crate) enum IndexUpdate {
     Replace(Vec<VaultItem>),
-    ReplaceWithSends(Vec<VaultItem>, Vec<crate::send::SendItem>),
+    FullSync(Option<(Vec<VaultItem>, Vec<crate::send::SendItem>)>),
     Upsert(Box<VaultItem>),
     Remove(String),
     UpsertSend(Box<crate::send::SendItem>),
@@ -107,9 +107,16 @@ impl VaultManager {
             .map_err(|e| e.error)?;
         match index {
             IndexUpdate::Replace(replacement) => *items = replacement,
-            IndexUpdate::ReplaceWithSends(replacement_items, replacement_sends) => {
-                *items = replacement_items;
-                *sends = replacement_sends;
+            IndexUpdate::FullSync(plaintext) => {
+                if let Some((replacement_items, replacement_sends)) = plaintext {
+                    *items = replacement_items;
+                    *sends = replacement_sends;
+                }
+                // The validated write epoch and held account guard exclude any
+                // newer receipt that this snapshot did not have a chance to see.
+                if let Ok(mut updates) = self.cipher_updates.lock() {
+                    updates.reconcile(&updated);
+                }
             }
             IndexUpdate::Upsert(item) => {
                 items.retain(|cached| cached.id != item.id);

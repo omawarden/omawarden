@@ -83,7 +83,7 @@ impl VaultManager {
             }
             updated.last_sync = Some(chrono::Utc::now().to_rfc3339());
             let count = updated.ciphers.len();
-            let index = if session.unlocked {
+            let plaintext = if session.unlocked {
                 let key = self
                     .user_key
                     .read()
@@ -100,13 +100,13 @@ impl VaultManager {
                     updated.enc_private_key.as_deref(),
                 );
                 let sends = crate::send::decrypt_sync_sends(&updated.sends, key, &base_url);
-                IndexUpdate::ReplaceWithSends(items, sends)
+                Some((items, sends))
             } else {
                 // Low-level callers may refresh ciphertext while locked. They
                 // must never populate a plaintext index or unlock the vault.
-                IndexUpdate::CiphertextOnly
+                None
             };
-            match self.commit_cache(&base, updated, index, session) {
+            match self.commit_cache(&base, updated, IndexUpdate::FullSync(plaintext), session) {
                 Ok(()) => return Ok(count),
                 Err(CacheCommitError::Conflict) if attempt == 0 => continue,
                 Err(error) => return Err(error.to_string()),

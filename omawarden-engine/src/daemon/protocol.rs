@@ -175,6 +175,9 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 /// Capability identifier for the `vault_get` Daemon Protocol action (ADR-0037).
 pub const CAPABILITY_VAULT_GET: &str = "vault_get";
 
+/// Supports the `expected_revision` precondition on `cipher_update`.
+pub const CAPABILITY_CIPHER_UPDATE_EXPECTED_REVISION: &str = "cipher_update_expected_revision";
+
 /// Capability identifier for Organization & Collection write operations and
 /// permission-aware discovery (`org_list`, `/partial`, create/edit/delete/share/collections) (ADR-0038).
 pub const CAPABILITY_ORG_WRITE: &str = "org_write";
@@ -214,6 +217,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     "folder_crud",
     "login_totp_uri_match",
     CAPABILITY_VAULT_GET,
+    CAPABILITY_CIPHER_UPDATE_EXPECTED_REVISION,
     CAPABILITY_ORG_WRITE,
     CAPABILITY_ATTACHMENT_UPLOAD,
     CAPABILITY_ATTACHMENT_DELETE,
